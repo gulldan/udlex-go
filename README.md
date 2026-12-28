@@ -4,8 +4,10 @@
 
 Turn a slice of tokens into dictionary forms. The bundled example maps
 `[cats mice unknown]` to `[cat mouse unknown]`. You supply the tokens.
-The [Rust engine](https://github.com/gulldan/udlex) looks them up locally
-through cgo, so your application can run offline once the dictionary is in place.
+The [Rust engine](https://github.com/gulldan/udlex) runs offline once the dictionary is in place.
+
+I [built the cgo bridge](https://github.com/gulldan/udlex-go/commit/5378e74de5336ceaa34697f701adb0340eb77690) to pass words to Rust in batches
+and reuse the output buffer between calls.
 
 ## Try the example
 
