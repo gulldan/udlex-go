@@ -2,5 +2,5 @@
 
 package udlex_test
 
-// Под детектором гонок счётчик аллокаций меряет сам детектор.
+// The race detector itself allocates, so allocation counts are skipped.
 const raceDetector = true

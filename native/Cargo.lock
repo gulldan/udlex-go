@@ -386,7 +386,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "udlex-go-capi"
-version = "1.0.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -395,15 +395,15 @@ dependencies = [
 
 [[package]]
 name = "udlex-rs"
-version = "1.0.1"
-source = "git+https://github.com/gulldan/udlex.git?rev=b8c6bf2a124b94e0237b482974cb149c43669d18#b8c6bf2a124b94e0237b482974cb149c43669d18"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "344bf64970fef42ffc6223b33ef6730954af4a62ae2601c80a2fef292dbb79c7"
 dependencies = [
  "fst",
  "icu_casemap",
  "icu_locale_core",
  "icu_properties",
  "libc",
- "memchr",
  "memmap2",
  "serde",
  "serde_json",

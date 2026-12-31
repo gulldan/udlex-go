@@ -15,21 +15,22 @@ const (
 	opLemmaSpanText = "lemma_span_text"
 )
 
-// LemmaSpanText возвращает каноническую форму упоминания NER, пришедшего одной
-// строкой.
+// LemmaSpanText returns the canonical form of a named entity given as text.
 //
-//	lex.LemmaSpanText("Ленинградской области")  // Ленинградская область
+// Use it for mentions that your own entity recognizer found. A stored name
+// answers for the whole mention. Otherwise a single word is lemmatized as usual,
+// and a mention of several words comes back unchanged with all its whitespace.
+// The published dictionaries store few names of several words.
 //
-// Пробельные пробеги поверхности сохраняются байт в байт: если ни одна таблица
-// не ответила, вернётся ровно ваша строка. Пустая поверхность, из одних
-// пробелов или с краевым пробелом — отказ [CodeSurface], ничего не подрезается.
-// [Span].Separators здесь не задают: зазоры берутся из самого текста.
+// Empty text and text with leading or trailing whitespace fail with
+// [CodeSurface]. Leave [Span].Separators nil here.
 func (l *Lexicon) LemmaSpanText(text string, span ...Span) (string, error) {
 	info, err := l.LemmaSpanTextWithInfo(text, span...)
 	return info.Lemma, err
 }
 
-// LemmaSpanTextWithInfo — то же с провенансом ответа.
+// LemmaSpanTextWithInfo is [Lexicon.LemmaSpanText] with the stage that produced
+// the answer.
 func (l *Lexicon) LemmaSpanTextWithInfo(text string, span ...Span) (Info, error) {
 	options, err := one(opLemmaSpanText, "Span", span)
 	if err != nil {
@@ -39,7 +40,7 @@ func (l *Lexicon) LemmaSpanTextWithInfo(text string, span ...Span) (Info, error)
 		return Info{}, &Error{
 			Op:      opLemmaSpanText,
 			Code:    CodeArg,
-			Message: "Separators здесь не задают: зазоры берутся из самого текста",
+			Message: "Separators must be nil: the text already contains them",
 		}
 	}
 	ptr, err := l.pointer(opLemmaSpanText)
@@ -62,22 +63,20 @@ func (l *Lexicon) LemmaSpanTextWithInfo(text string, span ...Span) (Info, error)
 	return Info{}, errShortBuffer(opLemmaSpanText)
 }
 
-// LemmaSpan возвращает каноническую форму упоминания, заданного полуинтервалом
-// токенов [start, end).
+// LemmaSpan is [Lexicon.LemmaSpanText] for the tokens in [start, end).
 //
-//	lex.LemmaSpan([]string{"поехал", "в", "Нижний", "Новгород"}, 2, 4)
-//	// Нижний Новгород
+//	lex.LemmaSpan([]string{"moved", "to", "New", "York"}, 2, 4)
 //
-// Исходный текст между токенами спана задаётся в [Span].Separators — ровно
-// end-start-1 элемент; без него каждый стык становится одним пробелом.
-// Пустой или вышедший за границы интервал и неверная длина Separators —
-// ошибка [CodeArg].
+// The tokens are joined by [Span].Separators, which must have end-start-1
+// elements, or by single spaces if it is nil. An empty or out-of-range interval
+// and a wrong number of separators fail with [CodeArg].
 func (l *Lexicon) LemmaSpan(tokens []string, start, end int, span ...Span) (string, error) {
 	info, err := l.LemmaSpanWithInfo(tokens, start, end, span...)
 	return info.Lemma, err
 }
 
-// LemmaSpanWithInfo — то же с провенансом ответа.
+// LemmaSpanWithInfo is [Lexicon.LemmaSpan] with the stage that produced the
+// answer.
 func (l *Lexicon) LemmaSpanWithInfo(tokens []string, start, end int, span ...Span) (Info, error) {
 	options, err := one(opLemmaSpan, "Span", span)
 	if err != nil {
@@ -96,13 +95,13 @@ func (l *Lexicon) LemmaSpanWithInfo(tokens []string, start, end int, span ...Spa
 
 	var ok bool
 	if buf.in, buf.offsets, ok = pack(buf.in, buf.offsets, parts); !ok {
-		return Info{}, &Error{Op: opLemmaSpan, Code: CodeArg, Message: "спан длиннее 4 ГиБ"}
+		return Info{}, &Error{Op: opLemmaSpan, Code: CodeArg, Message: "span exceeds 4 GiB"}
 	}
 	hasSeparators := C.uint8_t(0)
 	if options.Separators != nil {
 		hasSeparators = 1
 		if buf.sepIn, buf.sepOff, ok = pack(buf.sepIn, buf.sepOff, options.Separators); !ok {
-			return Info{}, &Error{Op: opLemmaSpan, Code: CodeArg, Message: "зазоры длиннее 4 ГиБ"}
+			return Info{}, &Error{Op: opLemmaSpan, Code: CodeArg, Message: "separators exceed 4 GiB"}
 		}
 	}
 	buf.out = grow(buf.out, len(buf.in)+len(buf.sepIn)+outputSlack)
@@ -117,7 +116,7 @@ func (l *Lexicon) LemmaSpanWithInfo(tokens []string, start, end int, span ...Spa
 			&buf.length, &buf.source, &buf.cerr)
 		runtime.KeepAlive(l)
 		if status == statusSame {
-			// Поверхность склеивает ядро: SAME здесь — нарушение протокола.
+			// The engine joins the surface itself, so SAME breaks the protocol.
 			return Info{}, fail(opLemmaSpan, status, buf.cerr)
 		}
 		if status != statusMoreSpace {
@@ -128,14 +127,14 @@ func (l *Lexicon) LemmaSpanWithInfo(tokens []string, start, end int, span ...Spa
 	return Info{}, errShortBuffer(opLemmaSpan)
 }
 
-// spanParts проверяет интервал и список зазоров и отдаёт токены спана.
+// spanParts checks the interval and the separators and returns the span's tokens.
 func spanParts(tokens []string, start, end int, span Span) ([]string, error) {
 	if start < 0 || end > len(tokens) || start >= end {
 		return nil, &Error{
 			Op:   opLemmaSpan,
 			Code: CodeArg,
-			Message: "спан [" + strconv.Itoa(start) + ", " + strconv.Itoa(end) +
-				") пуст или вне границ " + strconv.Itoa(len(tokens)) + " токенов",
+			Message: "span [" + strconv.Itoa(start) + ", " + strconv.Itoa(end) +
+				") is empty or outside " + strconv.Itoa(len(tokens)) + " tokens",
 		}
 	}
 	parts := tokens[start:end]
@@ -143,8 +142,8 @@ func spanParts(tokens []string, start, end int, span Span) ([]string, error) {
 		return nil, &Error{
 			Op:   opLemmaSpan,
 			Code: CodeArg,
-			Message: "Separators: " + strconv.Itoa(len(span.Separators)) +
-				" элементов, ожидалось " + strconv.Itoa(len(parts)-1),
+			Message: "Separators has " + strconv.Itoa(len(span.Separators)) +
+				" elements, want " + strconv.Itoa(len(parts)-1),
 		}
 	}
 	return parts, nil

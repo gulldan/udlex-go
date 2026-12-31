@@ -19,16 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Данные, которые скачивают скрипты из scripts/, распространяются под своими
-лицензиями и этой не покрываются. Уведомления лежат рядом с самими данными:
-
-* Universal Dependencies 2.18 — по трибанку, преимущественно CC BY-SA 4.0;
-* UniMorph — по языку, см. репозитории github.com/unimorph;
-* Wiktionary через kaikki.org — CC BY-SA 4.0;
-* SGJP (польский) — BSD-2-Clause, уведомление в data/dictionaries/pol.LICENSE.
-
-Собирая бандл с этими источниками, вы перераспространяете и их: сохраняйте
-соответствующие уведомления.

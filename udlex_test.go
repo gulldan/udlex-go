@@ -36,8 +36,7 @@ var (
 	loaded      = map[string]*udlex.Lexicon{}
 )
 
-// lexicon открывает словарь один раз на процесс: открытие проверяет таблицы, а
-// лексикон неизменяем.
+// lexicon opens each language once per process.
 func lexicon(tb testing.TB, language string) *udlex.Lexicon {
 	tb.Helper()
 	path := bundle(tb)
@@ -51,13 +50,13 @@ func lexicon(tb testing.TB, language string) *udlex.Lexicon {
 		if path == fixtureBundle && (language == "eng" || language == "rus") {
 			tb.Fatalf("synthetic dictionary %s: %v", language, err)
 		}
-		tb.Skipf("словарь %s не открылся: %v", language, err)
+		tb.Skipf("cannot open the %s dictionary: %v", language, err)
 	}
 	loaded[language] = lex
 	return lex
 }
 
-// loadRus открывает отдельный rus-словарь с опциями и закрывает его в конце теста.
+// loadRus opens its own Russian lexicon and closes it at the end of the test.
 func loadRus(t *testing.T, options ...udlex.Option) *udlex.Lexicon {
 	t.Helper()
 	lex, err := udlex.Load(bundle(t), "rus", options...)
@@ -113,11 +112,11 @@ func assertCode(tb testing.TB, err error, code udlex.Code, what string) {
 	var failure *udlex.Error
 	switch {
 	case err == nil:
-		tb.Fatalf("%s: ошибки нет, а должна быть", what)
+		tb.Fatalf("%s: got no error, want %s", what, code)
 	case !errors.As(err, &failure):
-		tb.Fatalf("%s: %v — ожидался *udlex.Error", what, err)
+		tb.Fatalf("%s: got %v, want *udlex.Error", what, err)
 	case failure.Code != code:
-		tb.Fatalf("%s: код %s, ожидался %s (%v)", what, failure.Code, code, err)
+		tb.Fatalf("%s: got code %q, want %q (%v)", what, failure.Code, code, err)
 	}
 }
 
@@ -128,21 +127,21 @@ func TestVersionAndFormat(t *testing.T) {
 	}
 	constants := udlex.Constants()
 	if constants.Version == "" || constants.Version != udlex.Version() {
-		t.Fatalf("версия в константах %q, в пакете %q", constants.Version, udlex.Version())
+		t.Fatalf("Constants().Version = %q, Version() = %q", constants.Version, udlex.Version())
 	}
 	if !strings.Contains(string(manifest), "\nversion = "+strconv.Quote(constants.Version)+"\n") {
-		t.Fatalf("версия ядра %q не совпадает с версией native/Cargo.toml", constants.Version)
+		t.Fatalf("engine version %q differs from native/Cargo.toml; rebuild the archive in lib/", constants.Version)
 	}
 	if constants.FormatVersion == 0 || constants.MinFormatVersion == 0 || constants.FormatRange == "" ||
 		constants.Normalization == "" || constants.EntityEncoding == "" || constants.PhraseCodec == "" ||
 		len(constants.Sources) == 0 {
-		t.Fatalf("константы формата не заполнены: %+v", constants)
+		t.Fatalf("empty format constants: %+v", constants)
 	}
 	if !udlex.FormatSupported(constants.FormatVersion) {
-		t.Fatalf("сборка не читает формат %d, который сама же пишет", constants.FormatVersion)
+		t.Fatalf("this build does not read format %d, which it writes", constants.FormatVersion)
 	}
 	if udlex.FormatSupported(constants.MinFormatVersion - 1) {
-		t.Fatal("сборка объявила читаемым формат ниже своей нижней границы")
+		t.Fatal("a format below MinFormatVersion is reported as supported")
 	}
 	if remedy, err := udlex.FormatRemedy(constants.FormatVersion + 100); err != nil || remedy == "" {
 		t.Fatalf("FormatRemedy: %q, %v", remedy, err)
@@ -154,13 +153,12 @@ func TestCodeNames(t *testing.T) {
 		udlex.CodeArg, udlex.CodeUTF8, udlex.CodeOpen, udlex.CodeSurface,
 		udlex.CodeEntities, udlex.CodePanic, udlex.CodeClosed, udlex.CodeABI,
 	} {
-		if strings.HasPrefix(code.String(), "код ") {
-			t.Errorf("код %d печатается как %q", code, code)
+		if strings.HasPrefix(code.String(), "code ") {
+			t.Errorf("code %d has no name: %q", code, code)
 		}
 	}
 }
 
-// Примеры README обязаны работать буквально.
 func TestOneWord(t *testing.T) {
 	cases := []struct{ language, token, want string }{
 		{"rus", "котами", lemmaKot},
@@ -181,12 +179,12 @@ func TestOneWord(t *testing.T) {
 		{"hin", "किताबों", "किताब"},
 		{"kat", "წიგნები", "წიგნი"},
 		{"hye", "գիրքը", "գիրք"},
-		{"jpn", "読ん", "読む"}, // токен уже от сегментатора вызывающего
+		{"jpn", "読ん", "読む"},
 	}
 	for _, test := range cases {
 		t.Run(test.language, func(t *testing.T) {
 			if got := lemmaOf(t, lexicon(t, test.language), test.token); got != test.want {
-				t.Fatalf("Lemma(%q) = %q, ожидалось %q", test.token, got, test.want)
+				t.Fatalf("Lemma(%q) = %q, want %q", test.token, got, test.want)
 			}
 		})
 	}
@@ -207,35 +205,33 @@ func TestSentence(t *testing.T) {
 	for _, test := range cases {
 		t.Run(test.language, func(t *testing.T) {
 			if got := lemmasOf(t, lexicon(t, test.language), test.tokens); !slices.Equal(got, test.want) {
-				t.Fatalf("Lemmatize(%q) = %q, ожидалось %q", test.tokens, got, test.want)
+				t.Fatalf("Lemmatize(%q) = %q, want %q", test.tokens, got, test.want)
 			}
 		})
 	}
 }
 
-// Длина выхода — контракт: разметка вызывающего опирается на индексы. 32 «детей»
-// (10 байт → «ребенок», 14) исчерпывают запас буфера и проходят через
-// UDLEX_MORE_SPACE.
+// 32 times "детей" (10 bytes, lemma of 14) exceed the slack of the output buffer
+// and go through UDLEX_MORE_SPACE.
 func TestLemmatizeKeepsLengthAndGrowsBuffer(t *testing.T) {
 	lex := lexicon(t, "rus")
 	for _, size := range []int{0, 1, 2, 7, 64, 513} {
 		if got := lemmasOf(t, lex, slices.Repeat([]string{"котами"}, size)); len(got) != size {
-			t.Fatalf("на входе %d токенов, на выходе %d", size, len(got))
+			t.Fatalf("%d tokens gave %d lemmas", size, len(got))
 		}
 	}
 	want := lemmaOf(t, lex, "детей")
 	if len(want) <= len("детей") {
-		t.Skipf("лемма %q не длиннее формы: рост буфера не проверить", want)
+		t.Skipf("lemma %q is not longer than its token, so the buffer does not grow", want)
 	}
 	for index, lemma := range lemmasOf(t, lex, slices.Repeat([]string{"детей"}, 32))[1:] {
 		if lemma != want {
-			t.Fatalf("токен %d: %q, ожидалось %q", index+1, lemma, want)
+			t.Fatalf("token %d: got %q, want %q", index+1, lemma, want)
 		}
 	}
 }
 
-// Пакетный и потокенный маршруты пересекают границу по-разному, а отвечать
-// обязаны одинаково — и леммой, и провенансом.
+// Batch and single calls take different routes and must agree on lemma and source.
 func TestBatchAgreesWithSingle(t *testing.T) {
 	lex := lexicon(t, "rus")
 	tokens := strings.Fields(
@@ -251,7 +247,7 @@ func TestBatchAgreesWithSingle(t *testing.T) {
 	for index, token := range tokens {
 		want := infoOf(t, lex, token, udlex.Call{SentenceInitial: index == 0})
 		if batch[index] != want.Lemma || infos[index] != want {
-			t.Fatalf("токен %q: пакет дал %q / %+v, потокенно %+v", token, batch[index], infos[index], want)
+			t.Fatalf("token %q: batch gave %q / %+v, single call %+v", token, batch[index], infos[index], want)
 		}
 	}
 }
@@ -268,15 +264,15 @@ func TestInfo(t *testing.T) {
 	}
 	for token, want := range cases {
 		if got := infoOf(t, lex, token); got != want {
-			t.Errorf("LemmaWithInfo(%q) = %+v, ожидалось %+v", token, got, want)
+			t.Errorf("LemmaWithInfo(%q) = %+v, want %+v", token, got, want)
 		}
 	}
 	if got := infoOf(t, lex, "котами", udlex.Call{Protected: true}); got !=
 		(udlex.Info{Lemma: "котами", Source: udlex.SourceProtected}) {
-		t.Errorf("защищённый ответ: %+v", got)
+		t.Errorf("protected token: %+v", got)
 	}
 	if !knowsOf(t, lex, "котами") || knowsOf(t, lex, "дашборды") {
-		t.Error("Knows: котами должен быть известен, дашборды — нет")
+		t.Error("Knows: want true for котами and false for дашборды")
 	}
 }
 
@@ -302,19 +298,19 @@ func TestSourceContract(t *testing.T) {
 		{"context", true, true},
 	}
 	if len(cases) != int(udlex.SourceContext)+1 {
-		t.Fatalf("таблица покрывает %d кодов из %d", len(cases), udlex.SourceContext+1)
+		t.Fatalf("the table covers %d of %d codes", len(cases), udlex.SourceContext+1)
 	}
 	for code, test := range cases {
 		source := udlex.Source(code)
 		if !source.IsValid() || source.String() != test.name ||
 			source.IsLemmatized() != test.lemmatized || source.IsKnown() != test.known {
-			t.Errorf("код %d: %s valid=%v lemmatized=%v known=%v, ожидалось %+v",
+			t.Errorf("code %d: %s valid=%v lemmatized=%v known=%v, want %+v",
 				code, source, source.IsValid(), source.IsLemmatized(), source.IsKnown(), test)
 		}
 	}
 	unknown := udlex.Source(255)
 	if unknown.IsValid() || unknown.String() != "source(255)" || unknown.IsKnown() || unknown.IsLemmatized() {
-		t.Fatalf("неизвестный код должен быть консервативным: %s", unknown)
+		t.Fatalf("an unknown source must report nothing as known: %s", unknown)
 	}
 }
 
@@ -336,17 +332,17 @@ func TestLayeredUserDictionaryContract(t *testing.T) {
 		t.Fatalf("identity override = %+v", identity)
 	}
 	if !identity.Source.IsKnown() || !knowsOf(t, lex, "котами") {
-		t.Fatal("identity override обязан быть известным словарным ответом")
+		t.Fatal("an identity override must count as known")
 	}
 	if lower := infoOf(t, lex, "ДАШБОРДЫ"); lower != (udlex.Info{Lemma: "ручнойдашборд", Source: udlex.SourceUserLower}) {
 		t.Fatalf("lower override = %+v", lower)
 	}
 	if protected := infoOf(t, lex, "котами", udlex.Call{Protected: true}); protected.Source != udlex.SourceProtected {
-		t.Fatalf("protected затронул user layer: %+v", protected)
+		t.Fatalf("a protected token reached the user dictionary: %+v", protected)
 	}
 	if entity := infoOf(t, lex, "котами", udlex.Call{Entity: true}); entity.Source == udlex.SourceUser ||
 		entity.Source == udlex.SourceUserLower {
-		t.Fatalf("entity-only увидел user layer: %+v", entity)
+		t.Fatalf("an entity call reached the user dictionary: %+v", entity)
 	}
 
 	infos, err := lex.LemmatizeWithInfo([]string{"котами", "ДАШБОРДЫ"})
@@ -358,28 +354,28 @@ func TestLayeredUserDictionaryContract(t *testing.T) {
 		{Lemma: "ручнойдашборд", Source: udlex.SourceUserLower},
 	}
 	if !slices.Equal(infos, want) {
-		t.Fatalf("batch provenance = %+v, ожидалось %+v", infos, want)
+		t.Fatalf("batch sources = %+v, want %+v", infos, want)
 	}
 
 	meta, baseMeta := lex.Meta(), lexicon(t, "rus").Meta()
 	if !meta.HasUserDictionary || meta.UserEntries != 2 || meta.UserGeneration == nil {
-		t.Fatalf("layered metadata неполна: %+v", meta)
+		t.Fatalf("incomplete user dictionary metadata: %+v", meta)
 	}
 	if meta.Accuracy != nil || meta.Baseline != nil || meta.IsUseful != nil {
-		t.Fatalf("composite quality выдала base score: %+v", meta)
+		t.Fatalf("scores of the base dictionary shown for changed answers: %+v", meta)
 	}
 	if !reflect.DeepEqual(meta.BaseAccuracy, baseMeta.Accuracy) ||
 		!reflect.DeepEqual(meta.BaseBaseline, baseMeta.Baseline) ||
 		!reflect.DeepEqual(meta.BaseIsUseful, baseMeta.IsUseful) {
-		t.Fatalf("base quality изменилась под layer: layered=%+v base=%+v", meta, baseMeta)
+		t.Fatalf("base scores changed: with user dictionary %+v, without %+v", meta, baseMeta)
 	}
 
 	disabled := loadRus(t, udlex.WithUserDictionary(userBundle), udlex.WithoutUserDictionary())
 	if got := infoOf(t, disabled, "котами"); got.Source == udlex.SourceUser || got.Source == udlex.SourceUserLower {
-		t.Fatalf("WithoutUserDictionary не отключил lookup: %+v", got)
+		t.Fatalf("WithoutUserDictionary still looks up overrides: %+v", got)
 	}
 	if !disabled.Meta().HasUserDictionary {
-		t.Fatal("диагностический opt-out скрыл аутентифицированный layer")
+		t.Fatal("WithoutUserDictionary hides the user dictionary from Meta")
 	}
 }
 
@@ -392,7 +388,7 @@ func TestLayeredOpenAndFailClosedRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := infoOf(t, lex, "котами"); got.Source != udlex.SourceUser {
-		t.Fatalf("Open layered дал %+v", got)
+		t.Fatalf("Open with a user dictionary: %+v", got)
 	}
 	if err = lex.Close(); err != nil {
 		t.Fatal(err)
@@ -411,21 +407,21 @@ func TestLayeredOpenAndFailClosedRoots(t *testing.T) {
 	write(filepath.Join(empty, "user-bundle.json"), header)
 
 	_, err = udlex.Load(bundle(t), "rus", udlex.WithUserDictionary(filepath.Join(t.TempDir(), "missing")))
-	assertCode(t, err, udlex.CodeOpen, "отсутствующий user root")
+	assertCode(t, err, udlex.CodeOpen, "missing user bundle")
 	_, err = udlex.Load(bundle(t), "rus", udlex.WithUserDictionary(corrupt), udlex.WithoutUserDictionary())
-	assertCode(t, err, udlex.CodeOpen, "повреждённый layer за use_user=false")
+	assertCode(t, err, udlex.CodeOpen, "damaged user bundle with lookups off")
 
 	if loadRus(t, udlex.WithUserDictionary(empty)).Meta().HasUserDictionary {
-		t.Fatal("валидный root без rus объявлен активным layer")
+		t.Fatal("a user bundle without rus is reported as active")
 	}
 	emptyMeta := loadRus(t, udlex.WithUserDictionary(userBundleFixture(t, "empty-user-bundle"))).Meta()
 	if emptyMeta.HasUserDictionary || emptyMeta.UserEntries != 0 || emptyMeta.UserGeneration == nil {
-		t.Fatalf("пустое поколение не стало наблюдаемым base-only: %+v", emptyMeta)
+		t.Fatalf("an empty user dictionary must be visible but inactive: %+v", emptyMeta)
 	}
 	if !reflect.DeepEqual(emptyMeta.Accuracy, emptyMeta.BaseAccuracy) ||
 		!reflect.DeepEqual(emptyMeta.Baseline, emptyMeta.BaseBaseline) ||
 		!reflect.DeepEqual(emptyMeta.IsUseful, emptyMeta.BaseIsUseful) {
-		t.Fatalf("пустое поколение скрыло base quality: %+v", emptyMeta)
+		t.Fatalf("an empty user dictionary hides the base scores: %+v", emptyMeta)
 	}
 }
 
@@ -436,42 +432,55 @@ func TestMasks(t *testing.T) {
 		Protected: []bool{false, false, true},
 	})
 	if want := []string{"в", "Нью-Йорк", "ACME"}; !slices.Equal(got, want) {
-		t.Fatalf("с масками получилось %q, ожидалось %q", got, want)
+		t.Fatalf("with masks: got %q, want %q", got, want)
 	}
-	// Маска не длины входа — отказ, а не усечение, как ValueError в Python.
+	// A mask of the wrong length is refused, not cut.
 	for _, mask := range []udlex.Masks{
 		{Protected: []bool{true}},
 		{Entities: []bool{true, false, true}},
 		{SentenceInitial: []bool{}},
 	} {
 		_, err := lex.Lemmatize([]string{"а", "б"}, mask)
-		assertCode(t, err, udlex.CodeArg, "Lemmatize с маской не той длины")
+		assertCode(t, err, udlex.CodeArg, "Lemmatize with a wrong mask length")
 		_, err = lex.LemmatizeWithInfo([]string{"а", "б"}, mask)
-		assertCode(t, err, udlex.CodeArg, "LemmatizeWithInfo с маской не той длины")
+		assertCode(t, err, udlex.CodeArg, "LemmatizeWithInfo with a wrong mask length")
 	}
 }
 
-func TestSentenceMaskDoesNotOpenEntities(t *testing.T) {
-	lex := loadRus(t)
-	tokens := []string{"Мама", "мыла", "раму", "Кот", "спал"}
-	got := lemmasOf(t, lex, tokens, udlex.Masks{SentenceInitial: []bool{true, false, false, true, false}})
+func TestSentenceMask(t *testing.T) {
+	got := lemmasOf(t, lexicon(t, "rus"), []string{"Мама", "мыла", "раму", "Кот", "спал"},
+		udlex.Masks{SentenceInitial: []bool{true, false, false, true, false}})
 	if want := []string{"мама", "мыть", "рама", "кот", "спать"}; !slices.Equal(got, want) {
-		t.Fatalf("с маской предложений %q, ожидалось %q", got, want)
+		t.Fatalf("with a sentence mask: got %q, want %q", got, want)
 	}
-	if lex.EntitiesReady() {
-		t.Fatal("маска SentenceInitial открыла таблицу сущностей")
-	}
-	lemmasOf(t, lex, tokens, udlex.Masks{Entities: []bool{false, false, false, true, false}})
-	if !lex.EntitiesReady() {
-		t.Fatal("entity-строка пакета не открыла таблицу")
-	}
-	if err := lex.EnsureEntities(); err != nil {
+}
+
+func TestDamagedEntitiesFailLoad(t *testing.T) {
+	damaged := t.TempDir()
+	if err := os.CopyFS(damaged, os.DirFS(fixtureBundle)); err != nil {
 		t.Fatal(err)
 	}
+	tables, err := filepath.Glob(filepath.Join(damaged, "ru_sample", ".generations", "*", "entities.da"))
+	if err != nil || len(tables) != 1 {
+		t.Fatalf("entity tables: %q, %v", tables, err)
+	}
+	table, err := os.ReadFile(tables[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	table[len(table)/2] ^= 1
+	if err := os.WriteFile(tables[0], table, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = udlex.Load(damaged, "rus")
+	assertCode(t, err, udlex.CodeOpen, "Load with a damaged entity table")
+	t.Setenv(udlex.BundleVariable, damaged)
+	if _, installedErr := udlex.LoadInstalled("rus"); installedErr == nil || installedErr.Error() != err.Error() {
+		t.Fatalf("LoadInstalled = %v, want the cause from Load: %v", installedErr, err)
+	}
 }
 
-// Контекст меняет только точный ответ, у которого словарь выучил ключ; где
-// ключа нет, ответ тот же, что у Lemmatize.
+// A hint changes only answers for which the dictionary has learned one.
 func TestLemmatizeContext(t *testing.T) {
 	lex := lexicon(t, "rus")
 	tokens := []string{"Мама", "мыла", "раму", "в", "Нью-Йорке"}
@@ -487,15 +496,15 @@ func TestLemmatizeContext(t *testing.T) {
 	}
 	for index, info := range got {
 		if info != plain[index] && info.Source != udlex.SourceContext {
-			t.Fatalf("%q: %+v, без контекста %+v", tokens[index], info, plain[index])
+			t.Fatalf("%q: got %+v, without context %+v", tokens[index], info, plain[index])
 		}
 	}
 	if got, err = lex.LemmatizeContextWithInfo(tokens, nil, false, masks); err != nil || !slices.Equal(got, plain) {
-		t.Fatalf("без подсказок %+v (%v), ожидалось %+v", got, err, plain)
+		t.Fatalf("without hints: got %+v (%v), want %+v", got, err, plain)
 	}
 	lemmas, err := lex.LemmatizeContext(tokens, nil, false)
 	if want := lemmasOf(t, lex, tokens); err != nil || !slices.Equal(lemmas, want) {
-		t.Fatalf("без контекста %q (%v), ожидалось %q", lemmas, err, want)
+		t.Fatalf("without context: got %q (%v), want %q", lemmas, err, want)
 	}
 	for _, tags := range [][]string{upos[:2], {}} {
 		_, err = lex.LemmatizeContext(tokens, tags, false)
@@ -530,13 +539,13 @@ func TestSpanText(t *testing.T) {
 		"Ленинградской области":                     "Ленинградская область",
 		"Нижнего Новгорода":                         "Нижний Новгород",
 		"Московского государственного университета": "Московский государственный университет",
-		// Непокрытое возвращается байт в байт, с двойным, табуляцией и NBSP.
+		// An unknown span keeps its bytes, including double spaces, tabs and NBSP.
 		"Зюзюкин  Кабанчиковский":     "Зюзюкин  Кабанчиковский",
 		"Зюзюкин\tКабанчиковский":     "Зюзюкин\tКабанчиковский",
 		"Зюзюкин\u00a0Кабанчиковский": "Зюзюкин\u00a0Кабанчиковский",
 	} {
 		if got, err := lex.LemmaSpanText(text); err != nil || got != want {
-			t.Errorf("LemmaSpanText(%q) = %q (%v), ожидалось %q", text, got, err, want)
+			t.Errorf("LemmaSpanText(%q) = %q (%v), want %q", text, got, err, want)
 		}
 	}
 	for _, text := range []string{"", " ", "\t", " Москва", "Москва "} {
@@ -544,19 +553,19 @@ func TestSpanText(t *testing.T) {
 		assertCode(t, err, udlex.CodeSurface, strconv.Quote(text))
 	}
 	_, err := lex.LemmaSpanText("Нижнего Новгорода", udlex.Span{Separators: []string{" "}})
-	assertCode(t, err, udlex.CodeArg, "Separators у текстового спана")
+	assertCode(t, err, udlex.CodeArg, "Separators in LemmaSpanText")
 }
 
-// Оба ответа совпадают с поверхностью, но один — запись газеттира, второй —
-// пословная сборка: строкой Source не заменить. Случай опубликован в README.
-func TestDocumentedUnchangedSpanProvenance(t *testing.T) {
+// Both answers equal their input, but one is a stored name and the other is
+// composed word by word. Only Source tells them apart.
+func TestUnchangedSpanSource(t *testing.T) {
 	lex := lexicon(t, "rus")
 	for _, want := range []udlex.Info{
 		{Lemma: "Северного потока", Source: udlex.SourceEntity},
 		{Lemma: "щзхъ йцукен", Source: udlex.SourceComposed},
 	} {
 		if got, err := lex.LemmaSpanTextWithInfo(want.Lemma); err != nil || got != want {
-			t.Errorf("LemmaSpanTextWithInfo(%q) = %+v (%v), ожидалось %+v", want.Lemma, got, err, want)
+			t.Errorf("LemmaSpanTextWithInfo(%q) = %+v (%v), want %+v", want.Lemma, got, err, want)
 		}
 	}
 }
@@ -575,7 +584,7 @@ func TestSpanTokens(t *testing.T) {
 	}
 	for _, test := range cases {
 		if got, err := test.lex.LemmaSpan(test.tokens, test.start, test.end, test.span...); err != nil || got != test.want {
-			t.Errorf("LemmaSpan(%q) = %q (%v), ожидалось %q", test.tokens, got, err, test.want)
+			t.Errorf("LemmaSpan(%q) = %q (%v), want %q", test.tokens, got, err, test.want)
 		}
 	}
 	if bundle(t) != fixtureBundle {
@@ -589,26 +598,24 @@ func TestSpanTokens(t *testing.T) {
 	}
 	info, err := rus.LemmaSpanWithInfo([]string{"Нижнего", "Новгорода"}, 0, 2)
 	if err != nil || info != (udlex.Info{Lemma: "Нижний Новгород", Source: udlex.SourceEntity}) {
-		t.Fatalf("провенанс спана: %+v (%v)", info, err)
+		t.Fatalf("span source: %+v (%v)", info, err)
 	}
 
 	for _, bad := range []struct {
 		start, end int
 		span       udlex.Span
 	}{
-		{1, 1, udlex.Span{}},  // пустой
-		{2, 1, udlex.Span{}},  // перевёрнутый
-		{0, 5, udlex.Span{}},  // за краем
-		{-1, 2, udlex.Span{}}, // отрицательный
+		{1, 1, udlex.Span{}},
+		{2, 1, udlex.Span{}},
+		{0, 5, udlex.Span{}},
+		{-1, 2, udlex.Span{}},
 		{0, 2, udlex.Span{Separators: []string{" ", " "}}},
 	} {
 		_, err := rus.LemmaSpan([]string{"а", "б"}, bad.start, bad.end, bad.span)
-		assertCode(t, err, udlex.CodeArg, "негодный спан")
+		assertCode(t, err, udlex.CodeArg, "invalid span")
 	}
 }
 
-// Строка Go может не быть UTF-8; выдать её за лемму значило бы соврать про
-// источник ответа.
 func TestInvalidUTF8IsError(t *testing.T) {
 	lex := lexicon(t, "rus")
 	broken := string([]byte{0xff, 0xfe})
@@ -631,11 +638,11 @@ func TestLoadAndOpen(t *testing.T) {
 	lex := lexicon(t, "rus")
 	direct, err := udlex.Open(filepath.Join(bundle(t), lex.Meta().Name))
 	if err != nil {
-		t.Fatalf("прямое открытие каталога: %v", err)
+		t.Fatalf("Open: %v", err)
 	}
 	defer direct.Close()
 	if lemmaOf(t, direct, "котами") != lemmaOf(t, lex, "котами") {
-		t.Fatal("Open и Load открыли разное")
+		t.Fatal("Open and Load give different answers")
 	}
 }
 
@@ -643,7 +650,7 @@ func TestLoadInstalled(t *testing.T) {
 	path := bundle(t)
 	t.Setenv(udlex.BundleVariable, "")
 	if got := udlex.BundlePath(); got != udlex.DefaultBundle {
-		t.Fatalf("без переменной окружения BundlePath() = %q", got)
+		t.Fatalf("BundlePath() without the variable = %q", got)
 	}
 
 	t.Setenv(udlex.BundleVariable, path)
@@ -656,10 +663,10 @@ func TestLoadInstalled(t *testing.T) {
 	}
 	defer lex.Close()
 	if got := lemmaOf(t, lex, "котами"); got != lemmaKot {
-		t.Fatalf("установленный словарь ответил %q", got)
+		t.Fatalf("installed dictionary: got %q", got)
 	}
 	if languages, listErr := udlex.SupportedLanguages(); listErr != nil || len(languages) == 0 {
-		t.Fatalf("SupportedLanguages(): %d языков, %v", len(languages), listErr)
+		t.Fatalf("SupportedLanguages(): %d languages, %v", len(languages), listErr)
 	}
 
 	_, err = udlex.LoadInstalled("ru")
@@ -667,9 +674,15 @@ func TestLoadInstalled(t *testing.T) {
 		!strings.Contains(err.Error(), udlex.BundleVariable+"=") {
 		t.Fatalf("LoadInstalled(ru): %v", err)
 	}
-	t.Setenv(udlex.BundleVariable, t.TempDir())
-	if _, err := udlex.LoadInstalled("rus"); err == nil || !strings.Contains(err.Error(), "manifest.json") {
-		t.Fatalf("LoadInstalled в пустом каталоге: %v", err)
+	empty := t.TempDir()
+	t.Setenv(udlex.BundleVariable, empty)
+	var cause *udlex.Error
+	if _, err := udlex.Load(empty, "rus"); !errors.As(err, &cause) {
+		t.Fatalf("Load from an empty directory: %v", err)
+	}
+	if _, err := udlex.LoadInstalled("rus"); err == nil || !strings.Contains(err.Error(), "unpack a dictionary archive") ||
+		!strings.Contains(err.Error(), cause.Message) {
+		t.Fatalf("LoadInstalled from an empty directory: %v", err)
 	}
 }
 
@@ -679,21 +692,19 @@ func TestMeta(t *testing.T) {
 		meta.Entries == 0 || meta.TrainingTokens == 0 ||
 		meta.FormatVersion == 0 || meta.Normalization == "" ||
 		meta.EffectiveSpanCase == "" || meta.EffectiveSpanMultiword == "" {
-		t.Fatalf("паспорт словаря неполон: %+v", meta)
+		t.Fatalf("incomplete metadata: %+v", meta)
 	}
 }
 
-// Переопределение конвенций есть в сигнатуре Python — значит, и здесь, и
-// доезжает до ядра.
 func TestSpanConventionOverride(t *testing.T) {
 	meta := loadRus(t,
 		udlex.WithSpanCase(udlex.SpanCaseVerbatim),
 		udlex.WithSpanMultiword(udlex.SpanMultiwordCompose)).Meta()
 	if meta.EffectiveSpanCase != udlex.SpanCaseVerbatim || meta.EffectiveSpanMultiword != udlex.SpanMultiwordCompose {
-		t.Fatalf("конвенции не применились: %q %q", meta.EffectiveSpanCase, meta.EffectiveSpanMultiword)
+		t.Fatalf("span rules not applied: %q %q", meta.EffectiveSpanCase, meta.EffectiveSpanMultiword)
 	}
-	_, err := udlex.Load(bundle(t), "rus", udlex.WithSpanCase("наискосок"))
-	assertCode(t, err, udlex.CodeArg, "неизвестная конвенция")
+	_, err := udlex.Load(bundle(t), "rus", udlex.WithSpanCase("sideways"))
+	assertCode(t, err, udlex.CodeArg, "unknown span rule")
 }
 
 func TestLanguagesCatalog(t *testing.T) {
@@ -702,43 +713,43 @@ func TestLanguagesCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.IsSortedFunc(languages, func(a, b udlex.Language) int { return strings.Compare(a.ISO6393, b.ISO6393) }) {
-		t.Fatal("каталог не отсортирован")
+		t.Fatal("languages are not sorted")
 	}
 	index := slices.IndexFunc(languages, func(language udlex.Language) bool { return language.ISO6393 == "rus" })
 	if index < 0 || languages[index].Lexicon == "" || languages[index].Name == "" {
-		t.Fatalf("строки rus в каталоге нет или она неполна: %d", index)
+		t.Fatalf("rus is missing or incomplete: %d", index)
 	}
-	if _, err := udlex.Languages(filepath.Join(bundle(t), "не-бандл")); err == nil {
-		t.Fatal("каталог несуществующего пути прочитался")
+	if _, err := udlex.Languages(filepath.Join(bundle(t), "missing")); err == nil {
+		t.Fatal("Languages read a missing directory")
 	}
 }
 
 func TestGainNeedsBothSides(t *testing.T) {
 	accuracy := 0.9
 	if _, measured := (udlex.Language{Accuracy: &accuracy}).Gain(); measured {
-		t.Fatal("Gain() без базовой линии обязан отвечать «не измерено»")
+		t.Fatal("Gain() without a baseline must report false")
 	}
 }
 
 func TestProbeOptions(t *testing.T) {
-	// «логирует» знает только суффиксное правило.
+	// Only a suffix rule knows "логирует".
 	withoutRules := loadRus(t, udlex.WithoutRules())
 	if got := lemmaOf(t, withoutRules, "логирует"); got != "логирует" {
-		t.Fatalf("без правил получилось %q", got)
+		t.Fatalf("without rules: got %q", got)
 	}
 	if probes := withoutRules.Probes(); !probes.UseExact || probes.UseRules {
-		t.Fatalf("профиль не тот: %+v", probes)
+		t.Fatalf("wrong probes: %+v", probes)
 	}
 	if got := lemmaOf(t, loadRus(t, udlex.AlwaysProtected()), "котами"); got != "котами" {
-		t.Fatalf("защищённый лексикон вернул %q", got)
+		t.Fatalf("AlwaysProtected: got %q", got)
 	}
 
 	byDefault := loadRus(t)
 	if meta := byDefault.Meta(); meta.EffectiveEntitiesLower != meta.EntityLower || byDefault.Probes().UseEntitiesLower {
-		t.Fatalf("спановый ретрай не взят из поколения или протёк в профиль токена: %+v", meta)
+		t.Fatalf("the lowercase retry must follow the dictionary for spans only: %+v", meta)
 	}
 	if !loadRus(t, udlex.WithEntitiesLower()).Meta().EffectiveEntitiesLower {
-		t.Fatal("явный WithEntitiesLower не включил ретрай")
+		t.Fatal("WithEntitiesLower did not turn on the retry")
 	}
 }
 
@@ -751,7 +762,7 @@ func TestClosedLexiconReturnsErrClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := lex.Close(); err != nil {
-		t.Fatalf("повторный Close: %v", err)
+		t.Fatalf("second Close: %v", err)
 	}
 
 	span := []string{"Нижнего", "Новгорода"}
@@ -770,17 +781,16 @@ func TestClosedLexiconReturnsErrClosed(t *testing.T) {
 	for name, call := range calls {
 		err := call()
 		if !errors.Is(err, udlex.ErrClosed) {
-			t.Errorf("%s после Close: errors.Is(err, ErrClosed) = false, err = %v", name, err)
+			t.Errorf("%s after Close: got %v, want ErrClosed", name, err)
 		}
 		assertCode(t, err, udlex.CodeClosed, name)
 	}
 	if lex.EntitiesReady() {
-		t.Error("EntitiesReady() у закрытого словаря вернул true")
+		t.Error("EntitiesReady() = true after Close")
 	}
 }
 
-// Лексикон обещан для любого числа горутин, разные языки ничего не делят. Смысл
-// тест имеет под -race: ловит гонку и в пуле буферов.
+// Run with -race: it also covers the buffer pool.
 func TestConcurrentUse(t *testing.T) {
 	probes := []struct{ language, token, want string }{
 		{"rus", "котами", lemmaKot},
@@ -810,15 +820,15 @@ func TestConcurrentUse(t *testing.T) {
 				index := (worker + round) % len(probes)
 				probe, lex := probes[index], lexicons[index]
 				if got, err := lex.Lemma(probe.token); err != nil || got != probe.want {
-					t.Errorf("горутина %d, %s: %q (%v), ожидалось %q", worker, probe.language, got, err, probe.want)
+					t.Errorf("goroutine %d, %s: got %q (%v), want %q", worker, probe.language, got, err, probe.want)
 					return
 				}
 				if got, err := rus.Lemmatize(tokens); err != nil || !slices.Equal(got, want) {
-					t.Errorf("горутина %d: %q (%v), ожидалось %q", worker, got, err, want)
+					t.Errorf("goroutine %d: got %q (%v), want %q", worker, got, err, want)
 					return
 				}
 				if _, err := rus.LemmaSpanText("Нижнего Новгорода"); err != nil {
-					t.Errorf("горутина %d: %v", worker, err)
+					t.Errorf("goroutine %d: %v", worker, err)
 					return
 				}
 			}
@@ -841,41 +851,41 @@ func TestLemmatizeInto(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(dst) != len(tokens) {
-			t.Fatalf("на %d токенов вернулось %d лемм", len(tokens), len(dst))
+			t.Fatalf("%d tokens gave %d lemmas", len(tokens), len(dst))
 		}
 		for index, token := range tokens {
 			if want := lemmaOf(t, lex, token, udlex.Call{SentenceInitial: index == 0}); dst[index] != want {
-				t.Fatalf("токен %q: %q вместо %q", token, dst[index], want)
+				t.Fatalf("token %q: got %q, want %q", token, dst[index], want)
 			}
 		}
 	}
-	// При ошибке dst не меняется — ни содержимое, ни массив под ним.
+	// On error neither the content nor the array of dst changes.
 	for _, capacity := range []int{1, 8} {
 		dst := make([]string, 1, capacity)
 		dst[0] = "unchanged"
 		got, err := lex.LemmatizeInto(dst, []string{"котами", string([]byte{0xff})})
 		assertCode(t, err, udlex.CodeUTF8, "LemmatizeInto")
 		if len(got) != 1 || got[0] != "unchanged" || cap(got) != cap(dst) || &got[0] != &dst[0] {
-			t.Fatalf("capacity %d: dst изменился после ошибки: %q", capacity, got)
+			t.Fatalf("capacity %d: dst changed after an error: %q", capacity, got)
 		}
 	}
 }
 
-// Пустая строка — законный токен: буфер и смещения вырождаются, ответ — пустая строка.
+// An empty string is a valid token.
 func TestEmptyTokens(t *testing.T) {
 	lex := lexicon(t, "rus")
 	if got := lemmaOf(t, lex, ""); got != "" {
-		t.Fatalf("пустой токен стал %q", got)
+		t.Fatalf("empty token: got %q", got)
 	}
 	if got := lemmasOf(t, lex, []string{"", "мыла", ""}); !slices.Equal(got, []string{"", "мыть", ""}) {
-		t.Fatalf("пакет с пустыми токенами = %q", got)
+		t.Fatalf("batch with empty tokens: got %q", got)
 	}
 	if got := lemmasOf(t, lex, []string{"", "", ""}); !slices.Equal(got, []string{"", "", ""}) {
-		t.Fatalf("пакет из одних пустых токенов = %q", got)
+		t.Fatalf("batch of empty tokens: got %q", got)
 	}
 }
 
-// Освобождение забытого лексикона из уборки не должно задевать общее состояние.
+// The cleanup of a lexicon that was never closed must not affect others.
 func TestForgottenCloseIsCollected(t *testing.T) {
 	func() {
 		lex, err := udlex.Load(bundle(t), "rus")
@@ -883,7 +893,7 @@ func TestForgottenCloseIsCollected(t *testing.T) {
 			t.Fatal(err)
 		}
 		if lemmaOf(t, lex, "котами") != lemmaKot {
-			t.Fatal("словарь открылся, но отвечает не то")
+			t.Fatal("wrong lemma before the cleanup")
 		}
 	}()
 	for range 3 {
@@ -891,12 +901,10 @@ func TestForgottenCloseIsCollected(t *testing.T) {
 	}
 	runtime.Gosched()
 	if lemmaOf(t, lexicon(t, "rus"), "котами") != lemmaKot {
-		t.Fatal("после уборки чужого лексикона свой отвечает не то")
+		t.Fatal("wrong lemma after the cleanup of another lexicon")
 	}
 }
 
-// Собранный обратно текст отличается от исходного ровно леммами: gaps едут байт
-// в байт.
 func TestAppendLemmatized(t *testing.T) {
 	lex := lexicon(t, "rus")
 	tokens := []string{"Мама", "мыла", "раму"}
@@ -911,7 +919,7 @@ func TestAppendLemmatized(t *testing.T) {
 	}
 	for _, test := range cases {
 		if got, err := lex.AppendLemmatized([]byte(test.dst), tokens, test.gaps); err != nil || string(got) != test.want {
-			t.Errorf("AppendLemmatized(%q, %q) = %q (%v), ожидалось %q", test.dst, test.gaps, got, err, test.want)
+			t.Errorf("AppendLemmatized(%q, %q) = %q (%v), want %q", test.dst, test.gaps, got, err, test.want)
 		}
 	}
 
@@ -919,17 +927,16 @@ func TestAppendLemmatized(t *testing.T) {
 		"через опентелеметрию а разработчики читают дашборды детей")
 	got, err := lex.AppendLemmatized(nil, long, nil)
 	if want := strings.Join(lemmasOf(t, lex, long), " "); err != nil || string(got) != want {
-		t.Fatalf("текстовый путь дал %q (%v), потокенный — %q", got, err, want)
+		t.Fatalf("AppendLemmatized = %q (%v), Lemmatize gave %q", got, err, want)
 	}
 
 	_, err = lex.AppendLemmatized(nil, []string{"а", "б"}, []string{" "})
-	assertCode(t, err, udlex.CodeArg, "AppendLemmatized с gaps не той длины")
+	assertCode(t, err, udlex.CodeArg, "AppendLemmatized with a wrong number of gaps")
 }
 
-// Обещания про аллокации проверены счётчиком. Под -race он меряет детектор.
 func TestAllocations(t *testing.T) {
 	if raceDetector {
-		t.Skip("детектор гонок аллоцирует сам")
+		t.Skip("the race detector allocates")
 	}
 	lex := lexicon(t, "rus")
 	allocs := func(call func() error) float64 {
@@ -944,17 +951,17 @@ func TestAllocations(t *testing.T) {
 		"результаты новых исследований о климате северных областей ", 4))
 	out := make([]byte, 0, 4096)
 	if got := allocs(func() (err error) { out, err = lex.AppendLemmatized(out[:0], text, nil); return err }); got != 0 {
-		t.Errorf("AppendLemmatized: %.1f аллокаций, ожидалось 0", got)
+		t.Errorf("AppendLemmatized: %.1f allocations, want 0", got)
 	}
 
-	// Lemma аллоцирует только изменившуюся лемму; совпавшая — входная строка.
+	// Only a lemma that differs from its token is allocated.
 	for token, want := range map[string]float64{"дашборды": 0, lemmaKot: 0, "котами": 1} {
 		if got := allocs(func() error { _, err := lex.Lemma(token); return err }); got != want {
-			t.Errorf("Lemma(%q): %.1f аллокаций, ожидалось %.0f", token, got, want)
+			t.Errorf("Lemma(%q): %.1f allocations, want %.0f", token, got, want)
 		}
 	}
 	if got := allocs(func() error { _, err := lex.Knows("котами"); return err }); got != 0 {
-		t.Errorf("Knows: %.1f аллокаций, ожидалось 0", got)
+		t.Errorf("Knows: %.1f allocations, want 0", got)
 	}
 
 	tokens := strings.Fields("Мама мыла раму котами и дашборды")
@@ -966,6 +973,6 @@ func TestAllocations(t *testing.T) {
 	}
 	dst := make([]string, len(tokens))
 	if got := allocs(func() (err error) { dst, err = lex.LemmatizeInto(dst, tokens); return err }); int(got) != changed {
-		t.Errorf("LemmatizeInto: %.1f аллокаций при %d изменившихся леммах", got, changed)
+		t.Errorf("LemmatizeInto: %.1f allocations for %d changed lemmas", got, changed)
 	}
 }

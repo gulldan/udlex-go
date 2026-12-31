@@ -1,63 +1,61 @@
-//! C ABI над `udlex-rs`. Решений о лемматизации здесь нет: функции разбирают
-//! аргументы, зовут те же методы крейта, что и Python-биндинг, и кладут ответ в
-//! буфер вызывающего.
+//! C ABI over `udlex-rs` for the Go binding. It parses arguments, calls the
+//! crate and copies the answer into the caller's buffer; it decides nothing
+//! about lemmas.
 //!
-//! * Пакет приходит одним буфером байт плюс `count + 1` смещений: один переход
-//!   границы на предложение.
-//! * Память под ответ даёт вызывающий; не хватило — [`UDLEX_MORE_SPACE`] и
-//!   точный размер.
-//! * Лемма, равная входу, не копируется: флаг `out_same` (или [`UDLEX_SAME`])
-//!   разрешает вызывающему вернуть свою строку.
+//! * A batch is one byte buffer plus `count + 1` offsets, so a sentence crosses
+//!   the boundary once.
+//! * The caller owns the output buffer. If it is too small, the call returns
+//!   [`UDLEX_MORE_SPACE`] and the exact size.
+//! * A lemma equal to its token is not copied: `out_same` (or [`UDLEX_SAME`])
+//!   tells the caller to reuse its own string.
 //!
-//! Ошибка — отрицательный код и текст во владеемом буфере `err`, который
-//! освобождает [`udlex_bytes_free`].
+//! An error is a negative code plus text in the library-owned `err` buffer; free
+//! it with [`udlex_bytes_free`].
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use udlex_rs::{Lexicon, Options, RuntimeLexicon, Source, UserDictionary};
 
-// --- Коды возврата -------------------------------------------------------
+// --- Return codes --------------------------------------------------------
 
-/// Ответ записан в выходной буфер.
+/// The answer is in the output buffer.
 pub const UDLEX_OK: i32 = 0;
-/// Ответ побайтово равен входу; в выходной буфер ничего не записано.
+/// The answer equals the input; the output buffer is untouched.
 pub const UDLEX_SAME: i32 = 1;
-/// Выходного буфера не хватило; нужный размер записан в `out_len`.
+/// The output buffer is too small; `out_len` holds the required size.
 pub const UDLEX_MORE_SPACE: i32 = 2;
 
-/// Аргумент нарушает контракт: нулевой указатель, ломаные смещения, не та длина.
+/// Invalid argument: null pointer, broken offsets or a wrong length.
 pub const UDLEX_ERR_ARG: i32 = -1;
-/// Вход не UTF-8 или граница токена рассекает символ.
+/// The input is not UTF-8, or a token bound splits a character.
 pub const UDLEX_ERR_UTF8: i32 = -2;
-/// Словарь не открылся: нет каталога, битая таблица, несовместимый формат.
+/// The dictionary is missing, damaged or in an unsupported format.
 pub const UDLEX_ERR_OPEN: i32 = -3;
-/// Поверхность спана пуста, из одних пробелов или с краевым пробелом.
+/// The span is empty or has leading or trailing whitespace.
 pub const UDLEX_ERR_SURFACE: i32 = -4;
-/// Таблица именованных сущностей повреждена.
-pub const UDLEX_ERR_ENTITIES: i32 = -5;
-/// Паника внутри библиотеки — перехвачена, чтобы не разматывать стек через C.
+/// A panic inside the library, caught so that it does not unwind through C.
 pub const UDLEX_ERR_PANIC: i32 = -6;
 
-// --- Биты флагов вызова --------------------------------------------------
+// --- Call flags ----------------------------------------------------------
 
-/// Токен открывает предложение.
+/// The token starts a sentence.
 pub const UDLEX_SENTENCE_INITIAL: u8 = 1;
-/// Вернуть поверхность без единого поиска.
+/// Return the input without a lookup.
 pub const UDLEX_PROTECTED: u8 = 2;
-/// Узкий entity-профиль вместо обычной цепочки проб.
+/// Look only in the entity table.
 pub const UDLEX_ENTITY: u8 = 4;
 
-/// Владеемый библиотекой буфер: текст ошибки или JSON каталога.
+/// A buffer owned by the library: error text or JSON.
 ///
-/// Освобождается только через [`udlex_bytes_free`] — аллокатор Rust не
-/// обязан совпадать с аллокатором вызывающего.
+/// Free it only with [`udlex_bytes_free`]: the caller's allocator may differ
+/// from Rust's.
 #[repr(C)]
 #[derive(Debug)]
 pub struct UdlexBytes {
-    /// Начало буфера; null, если буфер пуст.
+    /// Start of the buffer; null if it is empty.
     pub ptr: *mut u8,
-    /// Длина в байтах.
+    /// Length in bytes.
     pub len: usize,
 }
 
@@ -80,35 +78,35 @@ impl UdlexBytes {
     }
 }
 
-/// Какие таблицы лексикону разрешено спрашивать; зеркало `udlex_rs::Options`.
+/// Tables that a lexicon may use; mirrors `udlex_rs::Options`.
 ///
-/// Ноль — «нет», любое ненулевое — «да». Указатель `NULL` вместо структуры
-/// означает профиль по умолчанию, тот же, что у `udlex.load` без аргументов.
+/// Zero is off, any other value is on. `NULL` instead of the struct selects the
+/// defaults.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct UdlexOptions {
-    /// Точная таблица имён собственных.
+    /// Entity table.
     pub use_entities: u8,
-    /// Она же по ключу в нижнем регистре; [`UDLEX_PROBE_DEFAULT`] — как решила
-    /// измеренная политика поколения.
+    /// Entity table with a lowercase key; [`UDLEX_PROBE_DEFAULT`] leaves the
+    /// choice to the dictionary.
     pub use_entities_lower: u8,
-    /// Корпусная таблица по точной форме.
+    /// Treebank vocabulary, exact form.
     pub use_exact: u8,
-    /// Корпусная таблица в нижнем регистре.
+    /// Treebank vocabulary, lowercase table.
     pub use_lower: u8,
-    /// Повтор точной корпусной таблицы по ключу в нижнем регистре.
+    /// Treebank vocabulary, exact table with a lowercase key.
     pub use_exact_lower: u8,
-    /// Внешний словарь-анализатор.
+    /// Merged dictionary table.
     pub use_external: u8,
-    /// Он же по ключу в нижнем регистре.
+    /// Merged dictionary table with a lowercase key.
     pub use_external_lower: u8,
-    /// Суффиксные правила для незнакомых форм.
+    /// Guesses for unknown words.
     pub use_rules: u8,
-    /// Не искать вовсе, возвращать поверхность.
+    /// Return every input without a lookup.
     pub protected: u8,
 }
 
-/// `use_entities_lower`: взять решение измеренной политики поколения.
+/// `use_entities_lower`: do what the dictionary asks for.
 pub const UDLEX_PROBE_DEFAULT: u8 = 2;
 
 impl From<UdlexOptions> for Options {
@@ -122,64 +120,61 @@ impl From<UdlexOptions> for Options {
             use_external: value.use_external != 0,
             use_external_lower: value.use_external_lower != 0,
             use_rules: value.use_rules != 0,
-            // The legacy open/load ABI is deliberately base-only. A user
-            // layer can only be attached by the explicit layered entrypoints.
+            // Plain open and load never use a user dictionary; only the
+            // layered functions attach one.
             use_user: false,
             protected: value.protected != 0,
         }
     }
 }
 
-/// Открытый словарь. Непрозрачен для C: раскладка структуры — не контракт.
+/// An open dictionary. Opaque to C.
 #[derive(Debug)]
 pub struct UdlexLexicon {
     inner: RuntimeLexicon,
     options: Options,
-    /// Строчный ретрай спанового пути: только он может следовать измеренной
-    /// политике поколения; узкий entity-профиль токена остаётся явным выбором.
+    /// Lowercase entity retry of span calls. Only spans follow the dictionary's
+    /// own setting; for single tokens the retry stays an explicit option.
     span_lower: bool,
 }
 
-// --- Разбор аргументов ---------------------------------------------------
+// --- Arguments -----------------------------------------------------------
 
-/// Ошибка, у которой уже есть код возврата и текст для вызывающего.
+/// A return code and its error text.
 struct Failure(i32, String);
 
 type Outcome = Result<i32, Failure>;
 
-/// Обязательный выходной указатель вызывающего.
 fn require<T>(ptr: *mut T, what: &str) -> Result<(), Failure> {
     if ptr.is_null() {
-        return Err(Failure(UDLEX_ERR_ARG, format!("{what}: нулевой указатель")));
+        return Err(Failure(UDLEX_ERR_ARG, format!("{what}: null pointer")));
     }
     Ok(())
 }
 
-/// Читает строку вызывающего как `&str`.
-///
 /// # Safety
 ///
-/// `ptr` либо null при `len == 0`, либо валидный указатель на `len` байт,
-/// живущих до конца вызова.
+/// `ptr` is null with `len == 0`, or points to `len` bytes that live until the
+/// call returns.
 unsafe fn borrow_str<'a>(ptr: *const u8, len: usize, what: &str) -> Result<&'a str, Failure> {
     if len == 0 {
         return Ok("");
     }
     if ptr.is_null() {
-        return Err(Failure(UDLEX_ERR_ARG, format!("{what}: нулевой указатель")));
+        return Err(Failure(UDLEX_ERR_ARG, format!("{what}: null pointer")));
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     std::str::from_utf8(bytes)
-        .map_err(|error| Failure(UDLEX_ERR_UTF8, format!("{what}: не UTF-8: {error}")))
+        .map_err(|error| Failure(UDLEX_ERR_UTF8, format!("{what}: not UTF-8: {error}")))
 }
 
-/// Разбирает пакетный вход: непрерывные байты плюс `count + 1` смещений. UTF-8
-/// проверяется один раз на весь буфер, границы — `str::get`, который не режет
-/// символ.
+/// Splits a batch into tokens. UTF-8 is checked once for the whole buffer, and
+/// `str::get` refuses bounds that split a character.
 ///
 /// # Safety
 ///
-/// Указатели описывают живые до конца вызова буферы заявленных длин.
+/// The pointers describe buffers of the given lengths that live until the call
+/// returns.
 unsafe fn borrow_tokens<'a>(
     data: *const u8,
     data_len: usize,
@@ -191,36 +186,33 @@ unsafe fn borrow_tokens<'a>(
         return Ok(Vec::new());
     }
     if offsets.is_null() {
-        return Err(Failure(
-            UDLEX_ERR_ARG,
-            format!("{what}: нулевой массив смещений"),
-        ));
+        return Err(Failure(UDLEX_ERR_ARG, format!("{what}: null offsets")));
     }
     let text = unsafe { borrow_str(data, data_len, what) }?;
     let Some(bounds) = count.checked_add(1) else {
-        return Err(Failure(
-            UDLEX_ERR_ARG,
-            format!("{what}: переполнение счёта"),
-        ));
+        return Err(Failure(UDLEX_ERR_ARG, format!("{what}: count overflow")));
     };
     let offsets = unsafe { std::slice::from_raw_parts(offsets, bounds) };
     let mut tokens = Vec::with_capacity(count);
     for index in 0..count {
         let (Some(&start), Some(&end)) = (offsets.get(index), offsets.get(index.saturating_add(1)))
         else {
-            return Err(Failure(UDLEX_ERR_ARG, format!("{what}: смещение за краем")));
+            return Err(Failure(
+                UDLEX_ERR_ARG,
+                format!("{what}: offset out of range"),
+            ));
         };
         let (start, end) = (start as usize, end as usize);
         if start > end {
             return Err(Failure(
                 UDLEX_ERR_ARG,
-                format!("{what}: смещения не возрастают на токене {index}"),
+                format!("{what}: offsets decrease at token {index}"),
             ));
         }
         let Some(token) = text.get(start..end) else {
             return Err(Failure(
                 UDLEX_ERR_UTF8,
-                format!("{what}: токен {index} режет символ или выходит за буфер"),
+                format!("{what}: token {index} splits a character or ends past the buffer"),
             ));
         };
         tokens.push(token);
@@ -228,11 +220,9 @@ unsafe fn borrow_tokens<'a>(
     Ok(tokens)
 }
 
-/// Необязательная маска по одному байту на токен.
-///
 /// # Safety
 ///
-/// `ptr` либо null, либо валиден на `count` байт.
+/// `ptr` is null or points to `count` bytes.
 unsafe fn borrow_flags<'a>(ptr: *const u8, count: usize) -> Option<&'a [u8]> {
     if ptr.is_null() || count == 0 {
         return None;
@@ -240,8 +230,8 @@ unsafe fn borrow_flags<'a>(ptr: *const u8, count: usize) -> Option<&'a [u8]> {
     Some(unsafe { std::slice::from_raw_parts(ptr, count) })
 }
 
-/// Приёмник ответов: пишет, пока хватает места, и всегда считает нужный размер,
-/// чтобы повтор после переполнения был ровно один.
+/// Writes answers while they fit and always counts the full size, so that one
+/// retry is enough.
 struct Sink {
     ptr: *mut u8,
     cap: usize,
@@ -270,7 +260,7 @@ impl Sink {
             return;
         }
         if !bytes.is_empty() {
-            // Вход и выход не пересекаются — контракт заголовка.
+            // Input and output do not overlap: the header requires it.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -291,9 +281,9 @@ impl Sink {
     }
 }
 
-// --- Обёртка границы -----------------------------------------------------
+// --- Boundary ------------------------------------------------------------
 
-/// Единственная точка, где паника не уходит в чужой рантайм.
+/// The only place that catches panics.
 unsafe fn boundary<F: FnOnce() -> Outcome>(err: *mut UdlexBytes, body: F) -> i32 {
     if !err.is_null() {
         unsafe { std::ptr::write(err, UdlexBytes::EMPTY) };
@@ -301,7 +291,7 @@ unsafe fn boundary<F: FnOnce() -> Outcome>(err: *mut UdlexBytes, body: F) -> i32
     let outcome = catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|_| {
         Err(Failure(
             UDLEX_ERR_PANIC,
-            "паника внутри udlex, перехвачена на границе C".to_owned(),
+            "internal panic in udlex".to_owned(),
         ))
     });
     match outcome {
@@ -319,33 +309,9 @@ fn open_failure(error: &udlex_rs::Error) -> Failure {
     Failure(UDLEX_ERR_OPEN, error.to_string())
 }
 
-fn entities_failure(error: &udlex_rs::Error) -> Failure {
-    Failure(UDLEX_ERR_ENTITIES, error.to_string())
-}
-
-/// Открывает таблицу сущностей, если вызов до неё дойдёт, — там же, где
-/// Python-биндинг.
-fn ensure_entities(lexicon: &UdlexLexicon, needed: bool) -> Result<(), Failure> {
-    if !needed || lexicon.inner.entities_ready() {
-        return Ok(());
-    }
-    lexicon
-        .inner
-        .ensure_entities()
-        .map_err(|e| entities_failure(&e))
-}
-
-/// Дойдёт ли потокенный вызов с таким профилем до таблицы сущностей.
-const fn token_reaches_entities(options: Options) -> bool {
-    !options.protected && (options.use_entities || options.use_entities_lower)
-}
-
 unsafe fn lexicon_ref<'a>(handle: *const UdlexLexicon) -> Result<&'a UdlexLexicon, Failure> {
     if handle.is_null() {
-        return Err(Failure(
-            UDLEX_ERR_ARG,
-            "нулевой указатель словаря".to_owned(),
-        ));
+        return Err(Failure(UDLEX_ERR_ARG, "null lexicon".to_owned()));
     }
     Ok(unsafe { &*handle })
 }
@@ -354,8 +320,8 @@ fn call_options(base: Options, flags: u8) -> Options {
     base.for_call(flags & UDLEX_PROTECTED != 0, flags & UDLEX_ENTITY != 0)
 }
 
-/// Отдаёт один ответ вызывающему. Ответ, равный `input` — строке вызывающего,
-/// — уходит как [`UDLEX_SAME`] без копии; `None` — поверхность склеена здесь.
+/// Writes one answer. An answer equal to `input` returns [`UDLEX_SAME`] without
+/// a copy; `None` means that the surface was joined here.
 unsafe fn deliver(
     text: &str,
     input: Option<&str>,
@@ -375,7 +341,7 @@ unsafe fn deliver(
         return UDLEX_SAME;
     }
     if text.is_empty() {
-        // Иначе вызывающий растил бы буфер до нуля и звал снова.
+        // With MORE_SPACE the caller would grow its buffer to 0 and call again.
         return UDLEX_OK;
     }
     if text.len() > cap || out.is_null() {
@@ -386,9 +352,9 @@ unsafe fn deliver(
     sink.status()
 }
 
-// --- Открытие и закрытие -------------------------------------------------
+// --- Open and close ------------------------------------------------------
 
-/// Версия крейта как строка с завершающим нулём.
+/// Version of this crate, null-terminated.
 #[unsafe(no_mangle)]
 pub extern "C" fn udlex_version() -> *const std::ffi::c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0")
@@ -396,11 +362,11 @@ pub extern "C" fn udlex_version() -> *const std::ffi::c_char {
         .cast::<std::ffi::c_char>()
 }
 
-/// Освобождает буфер, выданный библиотекой.
+/// Frees a buffer returned by the library.
 ///
 /// # Safety
 ///
-/// `bytes` получен из этой библиотеки и ещё не освобождался.
+/// `bytes` came from this library and has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_bytes_free(bytes: UdlexBytes) {
     if bytes.ptr.is_null() || bytes.len == 0 {
@@ -410,14 +376,14 @@ pub unsafe extern "C" fn udlex_bytes_free(bytes: UdlexBytes) {
     drop(unsafe { Box::from_raw(slice) });
 }
 
-/// Открывает скомпилированный каталог словаря.
+/// Opens a compiled dictionary directory.
 ///
-/// `span_case` и `span_multiword` — необязательные переопределения измеренных
-/// конвенций спанов; `NULL` оставляет то, что несёт поколение.
+/// `span_case` and `span_multiword` override the dictionary's span rules; `NULL`
+/// keeps them.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины; `out` — на один указатель.
+/// Pointers are valid for the given lengths, and `out` for one pointer.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_open(
@@ -447,11 +413,11 @@ pub unsafe extern "C" fn udlex_open(
     }
 }
 
-/// Открывает словарь одного языка из бандла: `rus` или `ru_taiga`.
+/// Opens one language of a bundle, for example `rus` or `ru_taiga`.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины; `out` — на один указатель.
+/// Pointers are valid for the given lengths, and `out` for one pointer.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_load(
@@ -485,15 +451,14 @@ pub unsafe extern "C" fn udlex_load(
     }
 }
 
-/// Открывает базовый каталог и явно подключает независимый user-бандл.
+/// [`udlex_open`] with a user bundle.
 ///
-/// Валидный user root без каталога ISO даёт base-only объект. Отсутствующий
-/// или повреждённый явно переданный root всегда является ошибкой, даже при
-/// `use_user == 0`; этот флаг отключает lookup, а не проверку конфигурации.
+/// A missing or damaged user bundle is an error even with `use_user == 0`, which
+/// only turns off lookups in it. A valid one without this language adds nothing.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины; `out` — на один указатель.
+/// Pointers are valid for the given lengths, and `out` for one pointer.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_open_layered(
@@ -528,11 +493,11 @@ pub unsafe extern "C" fn udlex_open_layered(
     }
 }
 
-/// Грузит язык из базового бандла и явно подключает независимый user-бандл.
+/// [`udlex_load`] with a user bundle; see [`udlex_open_layered`].
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины; `out` — на один указатель.
+/// Pointers are valid for the given lengths, and `out` for one pointer.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_load_layered(
@@ -571,12 +536,11 @@ pub unsafe extern "C" fn udlex_load_layered(
     }
 }
 
-/// Общее тело четырёх функций открытия: профиль, словарь из `open`, конвенции
-/// спанов и выдача указателя.
+/// Common body of the four open functions.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины; `out` — на один указатель.
+/// Pointers are valid for the given lengths, and `out` for one pointer.
 unsafe fn open_with(
     options: *const UdlexOptions,
     span_case: (*const u8, usize),
@@ -607,7 +571,7 @@ fn attach_user(base: Lexicon, user_bundle: &Path) -> Result<RuntimeLexicon, Fail
     RuntimeLexicon::new(base, user).map_err(|error| open_failure(&error))
 }
 
-/// Профиль из структуры вызывающего и флаг «строчный ретрай — по поколению».
+/// Options, and whether the dictionary decides on the lowercase entity retry.
 unsafe fn read_options(options: *const UdlexOptions) -> (Options, bool) {
     if options.is_null() {
         (Options::default(), true)
@@ -620,7 +584,7 @@ unsafe fn read_options(options: *const UdlexOptions) -> (Options, bool) {
     }
 }
 
-/// Необязательная строка: `NULL` означает «не задано», а не «пустая строка».
+/// `NULL` means "not set", not an empty string.
 unsafe fn borrow_opt<'a>(
     ptr: *const u8,
     len: usize,
@@ -656,8 +620,7 @@ fn publish(
     Ok(UDLEX_OK)
 }
 
-/// Переопределяет измеренные конвенции спанов; нужно только приёмке, в
-/// продакшене обе строки — `NULL`.
+/// Overrides the span rules, for evaluating dictionaries.
 fn apply_conventions(
     inner: &mut RuntimeLexicon,
     span_case: Option<&str>,
@@ -671,7 +634,7 @@ fn apply_conventions(
         let policy = udlex_rs::format::SpanCase::parse(value).ok_or_else(|| {
             Failure(
                 UDLEX_ERR_ARG,
-                format!("span_case: ожидалось \"transfer\" или \"verbatim\", получено {value:?}"),
+                format!("span_case: expected \"transfer\" or \"verbatim\", got {value:?}"),
             )
         })?;
         conventions.case_transfer = policy.transfers();
@@ -681,7 +644,7 @@ fn apply_conventions(
             Failure(
                 UDLEX_ERR_ARG,
                 format!(
-                    "span_multiword: ожидалось \"identity\", \"compose\" или \"head\", получено {value:?}"
+                    "span_multiword: expected \"identity\", \"compose\" or \"head\", got {value:?}"
                 ),
             )
         })?;
@@ -691,11 +654,11 @@ fn apply_conventions(
     Ok(())
 }
 
-/// Закрывает словарь. Повторный вызов на том же указателе — ошибка вызывающего.
+/// Closes a dictionary. `NULL` is allowed.
 ///
 /// # Safety
 ///
-/// `lexicon` получен из [`udlex_open`] или [`udlex_load`] и больше не в работе.
+/// `lexicon` came from this library, is not in use and has not been closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_close(lexicon: *mut UdlexLexicon) {
     if lexicon.is_null() {
@@ -704,54 +667,19 @@ pub unsafe extern "C" fn udlex_close(lexicon: *mut UdlexLexicon) {
     drop(unsafe { Box::from_raw(lexicon) });
 }
 
-/// Открывает и проверяет таблицу сущностей заранее.
-///
-/// # Safety
-///
-/// `lexicon` — живой указатель из этой библиотеки.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn udlex_ensure_entities(
-    lexicon: *const UdlexLexicon,
-    err: *mut UdlexBytes,
-) -> i32 {
-    unsafe {
-        boundary(err, || {
-            let lexicon = lexicon_ref(lexicon)?;
-            lexicon
-                .inner
-                .ensure_entities()
-                .map_err(|e| entities_failure(&e))?;
-            Ok(UDLEX_OK)
-        })
-    }
-}
+// --- Format --------------------------------------------------------------
 
-/// Открыта ли уже таблица сущностей: спановый запрос по ней ничего не читает.
-///
-/// # Safety
-///
-/// `lexicon` — живой указатель из этой библиотеки или `NULL`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn udlex_entities_ready(lexicon: *const UdlexLexicon) -> u8 {
-    if lexicon.is_null() {
-        return 0;
-    }
-    u8::from(unsafe { &*lexicon }.inner.entities_ready())
-}
-
-// --- Константы формата ---------------------------------------------------
-
-/// Читает ли эта сборка бандл, объявивший такую версию раскладки.
+/// Whether this build reads dictionaries of the format version.
 #[unsafe(no_mangle)]
 pub extern "C" fn udlex_format_supported(format_version: u32) -> u8 {
     u8::from(udlex_rs::FormatRange::READ.accepts(format_version))
 }
 
-/// Что делать вызывающему с форматом, который эта сборка не читает.
+/// What to do about a format that this build does not read.
 ///
 /// # Safety
 ///
-/// `out` указывает на одну структуру `UdlexBytes`.
+/// `out` points to one `UdlexBytes`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_format_remedy(
     format_version: u32,
@@ -783,12 +711,11 @@ struct ConstantsView {
     sources: [&'static str; 6],
 }
 
-/// Константы формата одним JSON-объектом — тот же набор, что атрибуты модуля
-/// Python.
+/// Format constants as one JSON object.
 ///
 /// # Safety
 ///
-/// `out` указывает на одну структуру `UdlexBytes`.
+/// `out` points to one `UdlexBytes`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_constants_json(out: *mut UdlexBytes, err: *mut UdlexBytes) -> i32 {
     unsafe {
@@ -811,7 +738,7 @@ pub unsafe extern "C" fn udlex_constants_json(out: *mut UdlexBytes, err: *mut Ud
     }
 }
 
-// --- Метаданные ----------------------------------------------------------
+// --- Metadata ------------------------------------------------------------
 
 #[derive(serde::Serialize)]
 struct MetaView<'a> {
@@ -837,7 +764,7 @@ struct MetaView<'a> {
     normalization: &'a str,
     span_case: Option<&'a str>,
     span_multiword: Option<&'a str>,
-    // Действующие конвенции: отличаются от поколения только после override.
+    // Rules in effect; they differ from the dictionary's only after an override.
     effective_span_case: &'static str,
     effective_span_multiword: &'static str,
     entity_lower: bool,
@@ -863,16 +790,16 @@ struct LanguageView {
 fn emit_json(value: &impl serde::Serialize, out: *mut UdlexBytes) -> Outcome {
     require(out, "out")?;
     let text = serde_json::to_string(value)
-        .map_err(|error| Failure(UDLEX_ERR_ARG, format!("сериализация: {error}")))?;
+        .map_err(|error| Failure(UDLEX_ERR_ARG, format!("cannot write JSON: {error}")))?;
     unsafe { std::ptr::write(out, UdlexBytes::owned(text)) };
     Ok(UDLEX_OK)
 }
 
-/// Метаданные открытого словаря одним JSON-объектом.
+/// Metadata of an open dictionary as one JSON object.
 ///
 /// # Safety
 ///
-/// `lexicon` живой, `out` — на одну структуру `UdlexBytes`.
+/// `lexicon` is open, and `out` points to one `UdlexBytes`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_meta_json(
     lexicon: *const UdlexLexicon,
@@ -884,7 +811,7 @@ pub unsafe extern "C" fn udlex_meta_json(
             let lexicon = lexicon_ref(lexicon)?;
             let meta = lexicon.inner.meta();
             let conventions = lexicon.inner.span_conventions();
-            // Те же четыре таблицы, что считает `udlex_languages_json`.
+            // The same four tables that `udlex_languages_json` counts.
             let entries = ["exact", "lower", "external", "entities"]
                 .into_iter()
                 .filter_map(|table| meta.entries.get(table).copied())
@@ -930,11 +857,11 @@ pub unsafe extern "C" fn udlex_meta_json(
     }
 }
 
-/// Каталог бандла одним JSON-массивом.
+/// Dictionaries of a bundle as one JSON array.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины.
+/// Pointers are valid for the given lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_languages_json(
     bundle: *const u8,
@@ -968,13 +895,13 @@ pub unsafe extern "C" fn udlex_languages_json(
     }
 }
 
-// --- Потокенный путь -----------------------------------------------------
+// --- Tokens --------------------------------------------------------------
 
-/// Лемма одного токена.
+/// Lemma of one token.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины и не пересекаются с `out`.
+/// Pointers are valid for the given lengths and do not overlap `out`.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_lemma(
@@ -993,7 +920,6 @@ pub unsafe extern "C" fn udlex_lemma(
             let lexicon = lexicon_ref(lexicon)?;
             let token = borrow_str(token, token_len, "token")?;
             let options = call_options(lexicon.options, flags);
-            ensure_entities(lexicon, token_reaches_entities(options))?;
             let answer =
                 lexicon
                     .inner
@@ -1011,11 +937,11 @@ pub unsafe extern "C" fn udlex_lemma(
     }
 }
 
-/// Отвечает ли хоть одна таблица на эту форму, без суффиксных правил.
+/// Whether any table holds the token; guesses do not count.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины.
+/// Pointers are valid for the given lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn udlex_knows(
     lexicon: *const UdlexLexicon,
@@ -1030,7 +956,6 @@ pub unsafe extern "C" fn udlex_knows(
             let lexicon = lexicon_ref(lexicon)?;
             let token = borrow_str(token, token_len, "token")?;
             let options = call_options(lexicon.options, flags);
-            ensure_entities(lexicon, token_reaches_entities(options))?;
             require(out, "out")?;
             let known =
                 lexicon
@@ -1042,18 +967,17 @@ pub unsafe extern "C" fn udlex_knows(
     }
 }
 
-/// Лемматизирует пакет токенов за один переход границы.
+/// Lemmatizes a batch of tokens.
 ///
-/// `flags` — либо `NULL` (первый токен начинает предложение, масок нет), либо
-/// `count` байт из [`UDLEX_SENTENCE_INITIAL`], [`UDLEX_PROTECTED`] и
-/// [`UDLEX_ENTITY`]. `out_offsets` обязателен и вмещает `count + 1` элемент.
-/// `out_same` обязателен и содержит отдельный транспортный флаг равенства;
-/// `out_sources` опционален и содержит только коды [`Source`].
+/// `flags` is `NULL` (only the first token starts a sentence) or `count` bytes of
+/// [`UDLEX_SENTENCE_INITIAL`], [`UDLEX_PROTECTED`] and [`UDLEX_ENTITY`].
+/// `out_offsets` holds `count + 1` elements. `out_same` holds `count` flags: 1
+/// means that the lemma equals its token. `out_sources` is `NULL` or receives
+/// `count` [`Source`] codes.
 ///
 /// # Safety
 ///
-/// Все указатели валидны на заявленные длины; входные и выходные буферы не
-/// пересекаются.
+/// Pointers are valid for the given lengths; input and output do not overlap.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_lemmatize(
@@ -1092,17 +1016,16 @@ pub unsafe extern "C" fn udlex_lemmatize(
     }
 }
 
-/// [`udlex_lemmatize`] с тем, что вызывающий знает о предложении.
+/// [`udlex_lemmatize`] with hints for ambiguous words.
 ///
-/// `upos_offsets` — `NULL` или `count + 1` смещений тегов UPOS в `upos_data`,
-/// по тегу на токен (пустой тег не спрашивается); `neighbours != 0` спрашивает
-/// ключи соседних слов, и граница предложения из `flags` для них — край.
-/// Точный ответ уступает ключу контекста, выученному сборщиком для
-/// неоднозначной формы, с источником `context`.
+/// `upos_offsets` is `NULL` or `count + 1` offsets into `upos_data`, one tag per
+/// token; an empty tag gives no hint. With `neighbours != 0` two words on
+/// each side also count, up to the sentence starts in `flags`. A lemma chosen by
+/// a hint has the source `context`.
 ///
 /// # Safety
 ///
-/// Как у [`udlex_lemmatize`]; буфер тегов живёт до конца вызова.
+/// As for [`udlex_lemmatize`].
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_lemmatize_context(
@@ -1155,15 +1078,13 @@ pub unsafe extern "C" fn udlex_lemmatize_context(
                 flags,
                 out,
                 |index, token, flag, options| {
-                    let (previous, next) = udlex_rs::format::neighbours(&tokens, index, opens);
-                    let wanted = neighbours != 0;
-                    lexicon.inner.lemma_in_context(
+                    let words = || udlex_rs::format::words_around(&tokens, index, opens);
+                    lexicon.inner.lemma_among(
                         token,
                         flag & UDLEX_SENTENCE_INITIAL != 0,
                         options,
                         upos.as_ref().and_then(|tags| tags.get(index).copied()),
-                        wanted.then_some(previous),
-                        wanted.then_some(next),
+                        (neighbours != 0).then(words).unwrap_or_default(),
                     )
                 },
             )
@@ -1171,7 +1092,7 @@ pub unsafe extern "C" fn udlex_lemmatize_context(
     }
 }
 
-/// Флаги токена: из маски, а без неё первый токен открывает предложение.
+/// Without a mask only the first token starts a sentence.
 fn flag_at(masks: Option<&[u8]>, index: usize) -> u8 {
     masks
         .and_then(|mask| mask.get(index).copied())
@@ -1182,15 +1103,14 @@ fn flag_at(masks: Option<&[u8]>, index: usize) -> u8 {
         })
 }
 
-/// Выходные буферы пакета: данные, ёмкость, смещения, `same`, источники, длина.
+/// Output buffers of a batch: data, capacity, offsets, `same`, sources, length.
 type BatchOut = (*mut u8, usize, *mut u32, *mut u8, *mut u8, *mut usize);
 
-/// Общее тело пакетных вызовов: проверка выхода, таблица сущностей, раскладка
-/// ответов. Ответ на токен даёт `answer(index, token, flags, options)`.
+/// Common body of the batch functions.
 ///
 /// # Safety
 ///
-/// Как у [`udlex_lemmatize`].
+/// As for [`udlex_lemmatize`].
 unsafe fn lemmatize_batch<'a>(
     lexicon: &'a UdlexLexicon,
     tokens: &[&'a str],
@@ -1212,17 +1132,9 @@ unsafe fn lemmatize_batch<'a>(
         require(out_offsets, "out_offsets")?;
         require(out_same, "out_same")?;
         let masks = borrow_flags(flags, count);
-        // Таблица сущностей (у ru — десятки МБ) открывается, только если до неё
-        // дойдёт хоть одна строка; зеркало питоновской batch_needs_entities.
-        let reaches = |flags: u8| {
-            let call = call_options(lexicon.options, flags);
-            call.use_entities && !call.protected
-        };
-        let needed = masks.map_or_else(|| reaches(0), |flags| flags.iter().any(|&f| reaches(f)));
-        ensure_entities(lexicon, needed)?;
         let bounds = count
             .checked_add(1)
-            .ok_or_else(|| Failure(UDLEX_ERR_ARG, "переполнение счёта токенов".to_owned()))?;
+            .ok_or_else(|| Failure(UDLEX_ERR_ARG, "token count overflow".to_owned()))?;
         let out_offsets = std::slice::from_raw_parts_mut(out_offsets, bounds);
         let out_same = std::slice::from_raw_parts_mut(out_same, count);
         let mut sources = if out_sources.is_null() {
@@ -1259,13 +1171,13 @@ unsafe fn lemmatize_batch<'a>(
     }
 }
 
-// --- Спановый путь -------------------------------------------------------
+// --- Spans ---------------------------------------------------------------
 
-/// Каноническая форма упоминания, пришедшего одной строкой.
+/// Canonical form of a mention given as text.
 ///
 /// # Safety
 ///
-/// Указатели валидны на заявленные длины и не пересекаются с `out`.
+/// Pointers are valid for the given lengths and do not overlap `out`.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_lemma_span_text(
@@ -1286,10 +1198,8 @@ pub unsafe extern "C" fn udlex_lemma_span_text(
             let mut options = lexicon.options;
             options.use_entities_lower = lexicon.span_lower;
             options.protected |= flags & UDLEX_PROTECTED != 0;
-            // Как в Python: ломаная поверхность отказывает раньше entity-таблицы.
             let (tokens, gaps) = udlex_rs::split_surface(text)
                 .map_err(|error| Failure(UDLEX_ERR_SURFACE, error.to_string()))?;
-            ensure_entities(lexicon, !options.protected)?;
             let separators = (!gaps.is_empty()).then_some(gaps.as_slice());
             let answer = lexicon.inner.lemma_span_with_info(
                 text,
@@ -1311,15 +1221,12 @@ pub unsafe extern "C" fn udlex_lemma_span_text(
     }
 }
 
-/// Каноническая форма упоминания, заданного токенами и зазорами между ними.
-///
-/// Поверхность склеивается здесь — по тем же правилам, что в Python-биндинге:
-/// без `separators` каждый стык становится одним пробелом.
+/// Canonical form of a mention given as tokens and the separators between them.
+/// Without separators the tokens are joined by single spaces.
 ///
 /// # Safety
 ///
-/// Все указатели валидны на заявленные длины; входные и выходные буферы не
-/// пересекаются.
+/// Pointers are valid for the given lengths; input and output do not overlap.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn udlex_lemma_span(
@@ -1347,7 +1254,7 @@ pub unsafe extern "C" fn udlex_lemma_span(
             if tokens.is_empty() {
                 return Err(Failure(
                     UDLEX_ERR_ARG,
-                    "спан пуст: нужен хотя бы один токен".to_owned(),
+                    "span is empty: at least one token is required".to_owned(),
                 ));
             }
             let separators = if has_separators == 0 {
@@ -1367,25 +1274,18 @@ pub unsafe extern "C" fn udlex_lemma_span(
             {
                 return Err(Failure(
                     UDLEX_ERR_ARG,
-                    format!(
-                        "separators: {} элементов, ожидалось {gaps}",
-                        separators.len()
-                    ),
+                    format!("separators: got {} elements, want {gaps}", separators.len()),
                 ));
             }
             let surface = join_surface(&tokens, separators.as_deref());
             if surface.is_empty() {
-                return Err(Failure(
-                    UDLEX_ERR_SURFACE,
-                    "поверхность спана пуста".to_owned(),
-                ));
+                return Err(Failure(UDLEX_ERR_SURFACE, "span text is empty".to_owned()));
             }
             let mut options = lexicon.options;
             options.use_entities_lower = lexicon.span_lower;
             options.protected |= flags & UDLEX_PROTECTED != 0;
-            ensure_entities(lexicon, !options.protected)?;
             let sentence_initial = flags & UDLEX_SENTENCE_INITIAL != 0;
-            // Однотокенный спан — поверхность без списка границ, как в Python.
+            // A span of one word is passed without token bounds.
             let answer = if tokens.len() <= 1 {
                 lexicon
                     .inner

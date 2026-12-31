@@ -11,23 +11,22 @@ import (
 	"unsafe"
 )
 
-// Биты флагов вызова — из заголовка, чтобы две стороны не разошлись.
+// Taken from the header so that both sides agree.
 const (
 	flagSentenceInitial = uint8(C.UDLEX_SENTENCE_INITIAL)
 	flagProtected       = uint8(C.UDLEX_PROTECTED)
 	flagEntity          = uint8(C.UDLEX_ENTITY)
 )
 
-// Коды возврата, которые не ошибка.
+// Return codes that are not errors.
 const (
 	statusOK        = C.int32_t(C.UDLEX_OK)
 	statusSame      = C.int32_t(C.UDLEX_SAME)
 	statusMoreSpace = C.int32_t(C.UDLEX_MORE_SPACE)
 )
 
-// bytePtr отдаёт указатель на начало среза или nil для пустого. Go-память без
-// Go-указателей можно отдавать в C, пока C её не сохраняет — это контракт
-// заголовка.
+// bytePtr returns nil for an empty slice. C may use Go memory only during the
+// call, and udlex.h keeps no pointers.
 func bytePtr(buffer []byte) *C.uint8_t {
 	if len(buffer) == 0 {
 		return nil
@@ -42,8 +41,8 @@ func offsetPtr(buffer []uint32) *C.uint32_t {
 	return (*C.uint32_t)(unsafe.Pointer(&buffer[0]))
 }
 
-// stringPtr отдаёт байты строки без копии. Пустая строка даёт NULL — для ядра
-// это «аргумент не задан».
+// stringPtr passes the string without a copy. An empty string becomes NULL,
+// which the engine reads as "not set".
 func stringPtr(text string) *C.uint8_t {
 	if len(text) == 0 {
 		return nil
@@ -51,7 +50,7 @@ func stringPtr(text string) *C.uint8_t {
 	return (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(text)))
 }
 
-// take копирует владеемый ядром буфер в строку и освобождает его.
+// take copies a buffer owned by the engine and frees it.
 func take(owned C.udlex_bytes) string {
 	if owned.ptr == nil || owned.len == 0 {
 		return ""
@@ -65,8 +64,8 @@ func fail(op string, code C.int32_t, owned C.udlex_bytes) error {
 	return &Error{Op: op, Code: Code(code), Message: take(owned)}
 }
 
-// cOptions переводит профиль в структуру C. Строчный ретрай, который никто не
-// задал явно, уходит как UDLEX_PROBE_DEFAULT: решает политика поколения.
+// cOptions leaves the lowercase entity retry to the dictionary unless the
+// caller chose it.
 func cOptions(probes Probes, lowerChosen bool) C.udlex_options {
 	lower := C.uint8_t(C.UDLEX_PROBE_DEFAULT)
 	if lowerChosen {
@@ -93,26 +92,26 @@ func cFlag(value bool) C.uint8_t {
 }
 
 const (
-	// Запас выходного буфера сверх длины входа: лемма обычно короче формы.
+	// Lemmas are usually shorter than their tokens; this covers most that are not.
 	outputSlack = 16
-	// Вторая попытка идёт с точным размером, который назвало ядро.
+	// The second attempt uses the exact size that the engine returned.
 	attempts = 2
 )
 
-// buffers — переиспользуемая память одного вызова.
+// buffers is the reusable memory of one call.
 type buffers struct {
-	in      []byte   // токены подряд
-	offsets []uint32 // границы токенов, len+1
-	sepIn   []byte   // зазоры спана подряд
-	sepOff  []uint32 // границы зазоров
-	uposIn  []byte   // теги UPOS подряд
-	uposOff []uint32 // границы тегов
-	out     []byte   // место под ответы
-	outOff  []uint32 // границы ответов
-	same    []byte   // ответ равен входу: отдать входную строку без копии
-	sources []byte   // финальная ступень по токену
+	in      []byte   // tokens, joined
+	offsets []uint32 // token bounds, len+1
+	sepIn   []byte   // span separators, joined
+	sepOff  []uint32 // separator bounds
+	uposIn  []byte   // UPOS tags, joined
+	uposOff []uint32 // tag bounds
+	out     []byte   // changed lemmas, joined
+	outOff  []uint32 // lemma bounds
+	same    []byte   // 1: the lemma equals the token and is not in out
+	sources []byte   // stage per token
 
-	// Выходные параметры C живут в пуле, чтобы cgo не уводил локальные в кучу.
+	// C output parameters live here so that cgo does not move locals to the heap.
 	length C.size_t
 	single C.uint8_t
 	source C.udlex_source
@@ -126,8 +125,8 @@ func (l *Lexicon) grab() *buffers {
 	return &buffers{}
 }
 
-// answer разбирает итог одиночного вызова ядра, кроме UDLEX_MORE_SPACE:
-// UDLEX_SAME значит, что ответ — сам surface.
+// answer reads the result of a single call, except UDLEX_MORE_SPACE.
+// UDLEX_SAME means that the answer is surface itself.
 func answer(op, surface string, status C.int32_t, buf *buffers) (Info, error) {
 	switch status {
 	case statusSame:
@@ -143,7 +142,7 @@ func answer(op, surface string, status C.int32_t, buf *buffers) (Info, error) {
 	return Info{Lemma: surface, Source: source}, nil
 }
 
-// grow подгоняет длину среза под нужную, переиспользуя ёмкость.
+// grow resizes the slice and reuses its capacity.
 func grow[T any](buffer []T, need int) []T {
 	if cap(buffer) >= need {
 		return buffer[:need]
@@ -151,7 +150,7 @@ func grow[T any](buffer []T, need int) []T {
 	return make([]T, need)
 }
 
-// pack раскладывает строки в непрерывный буфер и массив границ.
+// pack joins the strings and records their bounds.
 func pack(data []byte, offsets []uint32, values []string) ([]byte, []uint32, bool) {
 	data = data[:0]
 	offsets = append(offsets[:0], 0)
@@ -173,10 +172,10 @@ func decodeSource(op string, code uint8) (Source, error) {
 	return 0, &Error{
 		Op:      op,
 		Code:    CodeABI,
-		Message: "ядро вернуло неизвестный код Source " + strconv.Itoa(int(code)),
+		Message: "engine returned unknown source code " + strconv.Itoa(int(code)),
 	}
 }
 
 func errShortBuffer(op string) error {
-	return &Error{Op: op, Code: CodeArg, Message: "выходной буфер не сошёлся с двух попыток"}
+	return &Error{Op: op, Code: CodeArg, Message: "output buffer still too small on the second attempt"}
 }

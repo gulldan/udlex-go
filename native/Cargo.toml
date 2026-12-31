@@ -1,8 +1,8 @@
 [package]
 name = "udlex-go-capi"
-version = "1.0.1"
+version = "1.2.2"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.101"
 description = "C ABI for the udlex Go binding"
 license = "MIT"
 repository = "https://github.com/gulldan/udlex-go"
@@ -13,7 +13,7 @@ name = "udlex_capi"
 crate-type = ["staticlib"]
 
 [dependencies]
-udlex-rs = { git = "https://github.com/gulldan/udlex.git", rev = "b8c6bf2a124b94e0237b482974cb149c43669d18", default-features = false, features = ["infer"] }
+udlex-rs = { version = "=1.2.2", default-features = false, features = ["infer"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

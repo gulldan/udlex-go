@@ -1,6 +1,8 @@
-// Package udlex looks up lemmas for pretokenized text using local dictionaries.
+// Package udlex turns tokens into their dictionary forms: "mice were running"
+// becomes "mouse be run".
 //
-// Open a compiled bundle with [Load] and reuse the resulting [Lexicon] across
-// goroutines. Close it after all readers finish. The Rust core is linked
+// Open a dictionary with [Load], share the [Lexicon] across goroutines and close
+// it after all readers finish. Dictionaries are separate downloads, see
+// https://github.com/gulldan/udlex-go#install. The Rust engine is linked
 // statically through cgo.
 package udlex

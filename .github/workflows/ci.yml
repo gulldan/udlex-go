@@ -60,6 +60,23 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check that all versions match
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' native/Cargo.toml)
+          engine=$(sed -n 's/^udlex-rs = .*version = "=\([^"]*\)".*/\1/p' native/Cargo.toml)
+          status=0
+          if [ "$engine" != "$version" ]; then
+            echo "native/Cargo.toml: version is $version, udlex-rs pin is $engine" >&2
+            status=1
+          fi
+          for readme in README*.md; do
+            found=$(grep -oE 'udlex-go@v[0-9]+\.[0-9]+\.[0-9]+' "$readme" | sort -u)
+            if [ "$found" != "udlex-go@v$version" ]; then
+              echo "$readme: found '$found', want udlex-go@v$version" >&2
+              status=1
+            fi
+          done
+          exit $status
       - name: Check native archives
         run: |
           sha256sum --check --strict lib/SHA256SUMS

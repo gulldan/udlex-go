@@ -13,10 +13,10 @@ import (
 	"sync"
 )
 
-// ErrClosed возвращается вызовом к словарю, который уже закрыт.
-var ErrClosed = errors.New("словарь закрыт")
+// ErrClosed reports a call on a closed [Lexicon].
+var ErrClosed = errors.New("lexicon is closed")
 
-// Option — настройка загрузки словаря; действует на весь объект, а не на вызов.
+// Option configures a [Lexicon] when it is loaded.
 type Option func(*config)
 
 type config struct {
@@ -29,8 +29,8 @@ type config struct {
 	useUser       bool
 }
 
-// WithUserDictionary явно подключает независимый user-бандл. Отсутствующий или
-// повреждённый путь — ошибка загрузки; из окружения путь не читается.
+// WithUserDictionary adds your own word-to-lemma overrides from the user
+// bundle at path. A missing or damaged bundle fails the load.
 func WithUserDictionary(path string) Option {
 	return func(c *config) {
 		c.userBundle = path
@@ -38,70 +38,70 @@ func WithUserDictionary(path string) Option {
 	}
 }
 
-// WithoutUserDictionary оставляет подключённый user-бандл проверенным и видимым
-// в [Meta], но выключает поиск по нему — для диагностики.
+// WithoutUserDictionary turns off lookups in the user bundle. The bundle is
+// still checked and shown in [Meta], which helps when comparing answers.
 func WithoutUserDictionary() Option { return func(c *config) { c.useUser = false } }
 
-// WithProbes задаёт профиль проб целиком.
+// WithProbes sets every probe at once.
 //
-// Deprecated: нулевое значение Probes выключает все таблицы разом. Используйте
+// Deprecated: the zero Probes turns off all tables. Use
 // [WithoutRules], [WithoutExternal], [WithEntities].
 func WithProbes(probes Probes) Option {
 	return func(c *config) { c.probes, c.lowerChosen = probes, true }
 }
 
-// WithoutRules запрещает угадывать по суффиксу: незнакомая форма вернётся как есть.
+// WithoutRules returns unknown words unchanged instead of guessing their lemma.
 func WithoutRules() Option { return func(c *config) { c.probes.UseRules = false } }
 
-// WithoutExternal отключает внешний словарь-анализатор, оставляя корпусные таблицы.
+// WithoutExternal turns off the merged dictionary table and keeps the treebank tables.
 func WithoutExternal() Option {
 	return func(c *config) { c.probes.UseExternal, c.probes.UseExternalLower = false, false }
 }
 
-// WithEntities разрешает точную таблицу имён собственных на каждом вызове.
-// Для отдельных токенов хватает [Call].Entity.
+// WithEntities looks every token up in the entity table first. To do this for
+// single tokens, set [Call].Entity or [Masks].Entities.
 func WithEntities() Option { return func(c *config) { c.probes.UseEntities = true } }
 
-// WithEntitiesLower добавляет повтор таблицы имён по ключу в нижнем регистре.
-// Где его открыла измеренная политика (ces, rus), спановый путь делает это и
-// так; опция включает повтор всем и в entity-профиле токена.
+// WithEntitiesLower turns on the entity table and also retries it with a
+// lowercase key. Without this option, only span calls retry, and only if the
+// dictionary asks for it.
 func WithEntitiesLower() Option {
 	return func(c *config) {
 		c.probes.UseEntities, c.probes.UseEntitiesLower, c.lowerChosen = true, true, true
 	}
 }
 
-// AlwaysProtected закрепляет режим «не трогать» за всем объектом: каждый вызов
-// вернёт свою строку без единого поиска. Флаг вызова снять это не может.
+// AlwaysProtected makes every call return its input unchanged. Flags of a
+// single call cannot undo this.
 func AlwaysProtected() Option { return func(c *config) { c.probes.Protected = true } }
 
-// WithSpanCase переопределяет измеренную конвенцию регистра спанов:
-// [SpanCaseTransfer] или [SpanCaseVerbatim].
+// WithSpanCase overrides how the dictionary cases spans:
+// [SpanCaseTransfer] or [SpanCaseVerbatim].
 //
-// Deprecated: нужно только приёмке, которая живёт в Python.
+// Deprecated: meant only for evaluating dictionaries.
 func WithSpanCase(policy string) Option { return func(c *config) { c.spanCase = policy } }
 
-// WithSpanMultiword переопределяет конвенцию многословных спанов:
-// [SpanMultiwordIdentity], [SpanMultiwordCompose] или [SpanMultiwordHead].
+// WithSpanMultiword overrides how the dictionary answers multiword spans:
+// [SpanMultiwordIdentity], [SpanMultiwordCompose] or [SpanMultiwordHead].
 //
-// Deprecated: нужно только приёмке, которая живёт в Python.
+// Deprecated: meant only for evaluating dictionaries.
 func WithSpanMultiword(policy string) Option {
 	return func(c *config) { c.spanMultiword = policy }
 }
 
-// Значения конвенций спанов, как их пишут метаданные поколения.
+// Values for [WithSpanCase] and [WithSpanMultiword].
 const (
-	SpanCaseTransfer      = "transfer" // перенести регистр поверхности на ответ
-	SpanCaseVerbatim      = "verbatim" // вернуть значение таблицы нетронутым
-	SpanMultiwordIdentity = "identity" // непокрытый спан вернуть как есть
-	SpanMultiwordCompose  = "compose"  // собрать спан из пословных ответов
-	SpanMultiwordHead     = "head"     // ответить за голову, хвост оставить
+	SpanCaseTransfer      = "transfer" // copy the case of the input to the lemma
+	SpanCaseVerbatim      = "verbatim" // return the stored lemma as is
+	SpanMultiwordIdentity = "identity" // return an unknown span unchanged
+	SpanMultiwordCompose  = "compose"  // lemmatize an unknown span word by word
+	SpanMultiwordHead     = "head"     // lemmatize the head word and keep the rest
 )
 
-// Lexicon — открытый словарь одного языка.
+// Lexicon is an open dictionary for one language.
 //
-// Неизменяем и безопасен для любого числа горутин. Пользоваться только по
-// указателю: внутри лежит пул буферов.
+// It is immutable, and any number of goroutines may share it. Do not copy the
+// struct. Keep the dictionary files unchanged until [Lexicon.Close].
 type Lexicon struct {
 	handle *lexiconHandle
 	probes Probes
@@ -109,15 +109,15 @@ type Lexicon struct {
 	pool   sync.Pool
 }
 
-// lexiconHandle отделён от [Lexicon], чтобы уборка забытого Close не держала
-// сам объект достижимым.
+// lexiconHandle is separate from [Lexicon] so that the cleanup of a lexicon
+// that was never closed does not keep it reachable.
 type lexiconHandle struct {
 	ptr   *C.udlex_lexicon
 	close func()
 }
 
-// Load открывает словарь одного языка из бандла; language — код ISO 639-3
-// (`rus`) или имя лексикона (`ru_taiga`).
+// Load opens one language of a bundle directory. The language is an ISO 639-3
+// code such as "rus" or a [Language].Lexicon name.
 //
 //	lex, err := udlex.Load("bundle", "rus")
 func Load(bundle, language string, options ...Option) (*Lexicon, error) {
@@ -141,8 +141,8 @@ func Load(bundle, language string, options ...Option) (*Lexicon, error) {
 	})
 }
 
-// Open открывает скомпилированный каталог словаря напрямую, минуя каталог
-// бандла: путь к корню языка или к конкретному поколению.
+// Open opens a dictionary directory without its bundle: either a language
+// directory such as bundle/rus or one generation inside it.
 func Open(path string, options ...Option) (*Lexicon, error) {
 	return open("open", options, func(c *config, probes *C.udlex_options, out **C.udlex_lexicon, cerr *C.udlex_bytes) C.int32_t {
 		if c.hasUserBundle {
@@ -191,57 +191,32 @@ func open(
 		return nil, errors.Join(err, lexicon.Close())
 	}
 	lexicon.meta = meta
-	// Профиль, спрашивающий таблицу имён на каждом токене, проверяет её сразу:
-	// повреждение — отказ загрузки, а не отказ посреди текста.
-	if !settings.probes.Protected && settings.probes.UseEntities {
-		if err := lexicon.EnsureEntities(); err != nil {
-			return nil, errors.Join(err, lexicon.Close())
-		}
-	}
 	return lexicon, nil
 }
 
-// Close освобождает таблицы. Повторный вызов безвреден; звать параллельно с
-// работающим вызовом нельзя.
+// Close frees the dictionary. Wait for all running calls first: closing during
+// a call can crash the program. Closing twice is safe.
 func (l *Lexicon) Close() error {
 	l.handle.close()
 	return nil
 }
 
-// Meta — паспорт словаря: язык, вариант, из чего выучен, что измерено.
+// Meta describes the dictionary: language, contents and measured accuracy.
 func (l *Lexicon) Meta() Meta { return l.meta }
 
-// Probes — профиль проб, с которым словарь загружен.
+// Probes returns the tables this lexicon was loaded to use.
 func (l *Lexicon) Probes() Probes { return l.probes }
 
-// EnsureEntities открывает и проверяет таблицу именованных сущностей.
-//
-// Обычно она читается лениво, при первом спановом или entity-вызове; позовите
-// EnsureEntities на старте, чтобы узнать о повреждении сразу.
+// EnsureEntities returns an error only if the lexicon is closed: [Load] and
+// [Open] already check the entity table.
 func (l *Lexicon) EnsureEntities() error {
-	ptr, err := l.pointer("ensure_entities")
-	if err != nil {
-		return err
-	}
-	var cerr C.udlex_bytes
-	status := C.udlex_ensure_entities(ptr, &cerr)
-	runtime.KeepAlive(l)
-	if status != statusOK {
-		return fail("ensure_entities", status, cerr)
-	}
-	return nil
+	_, err := l.pointer("ensure_entities")
+	return err
 }
 
-// EntitiesReady сообщает, открыта ли уже таблица имён собственных.
-func (l *Lexicon) EntitiesReady() bool {
-	ptr, err := l.pointer("entities_ready")
-	if err != nil {
-		return false
-	}
-	ready := C.udlex_entities_ready(ptr)
-	runtime.KeepAlive(l)
-	return ready != 0
-}
+// EntitiesReady reports whether the lexicon is open: [Load] and [Open] already
+// read the entity table.
+func (l *Lexicon) EntitiesReady() bool { return l.handle.ptr != nil }
 
 func (l *Lexicon) readMeta() (Meta, error) {
 	ptr, err := l.pointer("meta")
@@ -261,7 +236,7 @@ func (l *Lexicon) readMeta() (Meta, error) {
 	return meta, nil
 }
 
-// pointer отдаёт указатель ядра или ErrClosed, названный операцией вызывающего.
+// pointer returns the engine handle, or [ErrClosed] under the caller's op.
 func (l *Lexicon) pointer(op string) (*C.udlex_lexicon, error) {
 	if l.handle.ptr == nil {
 		return nil, &Error{Op: op, Code: CodeClosed, Err: ErrClosed}
@@ -269,8 +244,8 @@ func (l *Lexicon) pointer(op string) (*C.udlex_lexicon, error) {
 	return l.handle.ptr, nil
 }
 
-// one допускает одну структуру опций: вторая значила бы, что вызывающий ждёт
-// их сложения, и молча её не проглотить.
+// one rejects a second options struct: a caller who passes two expects them to
+// be merged.
 func one[T any](op, what string, values []T) (T, error) {
 	var zero T
 	switch len(values) {
@@ -282,27 +257,27 @@ func one[T any](op, what string, values []T) (T, error) {
 		return zero, &Error{
 			Op:      op,
 			Code:    CodeArg,
-			Message: "передано " + strconv.Itoa(len(values)) + " структур " + what + ", допустима одна",
+			Message: "got " + strconv.Itoa(len(values)) + " " + what + " values, want at most one",
 		}
 	}
 }
 
-// Lemma возвращает лемму одного токена.
+// Lemma returns the lemma of one token. A word that the dictionary neither
+// knows nor can guess comes back unchanged.
 //
-//	lex.Lemma("котами")                              // кот
-//	lex.Lemma("Мама", udlex.Call{SentenceInitial: true})
+//	lex.Lemma("mice")                                // mouse
+//	lex.Lemma("Mice", udlex.Call{SentenceInitial: true})
 //
-// Незнакомая форма возвращается как есть. Ошибка значит, что поиска не было:
-// строка не UTF-8, словарь закрыт или повреждена таблица имён собственных.
-// На потоковом тексте зовите [Lexicon.Lemmatize]: один переход границы на всё
-// предложение.
+// It fails if the token is not valid UTF-8 or the lexicon is closed. For
+// running text, [Lexicon.Lemmatize] is faster: it makes one cgo call per
+// sentence.
 func (l *Lexicon) Lemma(token string, call ...Call) (string, error) {
 	info, err := l.LemmaWithInfo(token, call...)
 	return info.Lemma, err
 }
 
-// LemmaWithInfo возвращает лемму вместе со ступенью, которая её выдала: только
-// так различимы «словарь не знает форму» и «знает, и ответ совпал с ней».
+// LemmaWithInfo returns the lemma and the stage that produced it. The stage
+// tells an unknown word from a known word that is its own lemma.
 func (l *Lexicon) LemmaWithInfo(token string, call ...Call) (Info, error) {
 	options, err := one("lemma", "Call", call)
 	if err != nil {
@@ -328,9 +303,9 @@ func (l *Lexicon) LemmaWithInfo(token string, call ...Call) (Info, error) {
 	return Info{}, errShortBuffer("lemma")
 }
 
-// Knows отвечает, нашла ли форму хоть одна таблица, — без суффиксных правил.
-// Сравнением лемм это не заменить: известное слово с леммой, равной форме,
-// выглядит как незнакомое.
+// Knows reports whether any table holds the token. Guesses do not count.
+// Comparing the lemma with the token is no substitute: a known word can be its
+// own lemma.
 func (l *Lexicon) Knows(token string, call ...Call) (bool, error) {
 	options, err := one("knows", "Call", call)
 	if err != nil {

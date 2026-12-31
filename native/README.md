@@ -1,8 +1,9 @@
 # Building the native libraries
 
-The C ABI crate pins the [udlex engine](https://github.com/gulldan/udlex) to an
-exact Git revision. Build from the repository root with the pinned Rust
-toolchain and a linker for the target. On macOS set `MACOSX_DEPLOYMENT_TARGET=11.0`.
+The C ABI crate pins the [udlex engine](https://github.com/gulldan/udlex) to one
+[crates.io release](https://crates.io/crates/udlex-rs). Build from the repository
+root with the pinned Rust toolchain and a linker for the target. On macOS set
+`MACOSX_DEPLOYMENT_TARGET=11.0`.
 
 | Rust target | Destination under `lib/` |
 | --- | --- |
@@ -36,5 +37,14 @@ archives.
 shasum -a 256 -- lib/*/libudlex_capi.a > lib/SHA256SUMS
 ```
 
-CI checks the hashes and links each archive in the Go tests. For a release,
-sign one `vX.Y.Z` tag matching the version in `native/Cargo.toml`.
+CI checks the hashes and links each archive in the Go tests.
+
+## Release
+
+1. Set one version in `native/Cargo.toml` (the package and the `udlex-rs` pin) and
+   in the `go get` line of every README. CI fails if they differ.
+2. Run `cargo update --manifest-path native/Cargo.toml udlex-rs`. If other crates
+   changed, update `licenses/CRATES.txt`. After a toolchain change, copy
+   `share/doc/rust/COPYRIGHT-library.html` from `rustc --print sysroot` to
+   `licenses/rust-library-copyright.html`.
+3. Rebuild all five archives and the hashes, then sign one `vX.Y.Z` tag.

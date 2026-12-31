@@ -10,37 +10,39 @@ import (
 	"strconv"
 )
 
-// Lemmatize лемматизирует уже разбитое на токены предложение.
+// Lemmatize returns one lemma per token, in the same order.
 //
-//	lex.Lemmatize([]string{"Мама", "мыла", "раму"})  // [мама мыть рама]
+//	lex.Lemmatize([]string{"mice", "were", "running"})  // [mouse be run]
 //
-// На выходе ровно столько же строк, сколько на входе. Первый токен считается
-// началом предложения; изменить это и разметить защищённые токены и сущности
-// можно через [Masks].
+// The first token counts as the start of a sentence; use [Masks] to mark other
+// starts, protected tokens and entities. Each token is looked up by itself; see
+// [Lexicon.LemmatizeContext] for ambiguous words.
 func (l *Lexicon) Lemmatize(tokens []string, masks ...Masks) ([]string, error) {
 	return l.LemmatizeInto(nil, tokens, masks...)
 }
 
-// LemmatizeInto — та же операция с переиспользованием dst. Без масок и с
-// достаточной ёмкостью dst аллоцирует только изменившиеся леммы. При ошибке dst
-// не меняется.
+// LemmatizeInto is [Lexicon.Lemmatize] with the result stored in dst if it has
+// the capacity. Without masks it then allocates only for lemmas that differ
+// from their token. On error dst is unchanged.
 func (l *Lexicon) LemmatizeInto(dst []string, tokens []string, masks ...Masks) ([]string, error) {
 	return l.lemmatizeInto(dst, tokens, masks, nil)
 }
 
-// LemmatizeWithInfo лемматизирует пакет и возвращает провенанс каждого ответа
-// за один переход границы.
+// LemmatizeWithInfo is [Lexicon.Lemmatize] with the stage that produced each
+// lemma.
 func (l *Lexicon) LemmatizeWithInfo(tokens []string, masks ...Masks) ([]Info, error) {
 	return l.lemmatizeWithInfo(tokens, masks, nil)
 }
 
-// LemmatizeContext — [Lexicon.Lemmatize] с тем, что вызывающий знает о
-// предложении: upos — тег UPOS на токен (nil — не спрашивать, пустой тег
-// пропускается), context — спрашивать ключи соседних слов; граница предложения
-// из [Masks] для них — край. Точный ответ уступает ключу контекста, выученному
-// для неоднозначной формы.
+// LemmatizeContext is [Lexicon.Lemmatize] with hints for ambiguous words, used
+// where the dictionary has learned them.
 //
-//	lex.LemmatizeContext([]string{"Из", "стали"}, []string{"ADP", "NOUN"}, false)
+//	lex.Lemmatize([]string{"the", "left", "side"})                   // [the leave side]
+//	lex.LemmatizeContext([]string{"the", "left", "side"}, nil, true) // [the left side]
+//
+// upos holds one Universal Dependencies part-of-speech tag per token; an empty
+// tag gives no hint, and nil means no tags. If context is true, two
+// words on each side also count, up to the sentence starts in [Masks].
 func (l *Lexicon) LemmatizeContext(
 	tokens, upos []string, context bool, masks ...Masks,
 ) ([]string, error) {
@@ -54,8 +56,8 @@ func (l *Lexicon) LemmatizeContext(
 	return lemmas, nil
 }
 
-// LemmatizeContextWithInfo — [Lexicon.LemmatizeContext] с провенансом: ответ
-// ключа контекста приходит с [SourceContext].
+// LemmatizeContextWithInfo is [Lexicon.LemmatizeContext] with the stage that
+// produced each lemma. A lemma chosen by a hint has [SourceContext].
 func (l *Lexicon) LemmatizeContextWithInfo(
 	tokens, upos []string, context bool, masks ...Masks,
 ) ([]Info, error) {
@@ -65,7 +67,7 @@ func (l *Lexicon) LemmatizeContextWithInfo(
 	return l.lemmatizeWithInfo(tokens, masks, &sentence{upos, context})
 }
 
-// sentence — контекст предложения для LemmatizeContext.
+// sentence holds the hints of LemmatizeContext.
 type sentence struct {
 	upos       []string
 	neighbours bool
@@ -76,8 +78,8 @@ func checkUPOS(tokens, upos []string) error {
 		return &Error{
 			Op:   "lemmatize_context",
 			Code: CodeArg,
-			Message: "upos не длины входа: " + strconv.Itoa(len(upos)) +
-				" вместо " + strconv.Itoa(len(tokens)),
+			Message: "upos has " + strconv.Itoa(len(upos)) +
+				" tags for " + strconv.Itoa(len(tokens)) + " tokens",
 		}
 	}
 	return nil
@@ -107,11 +109,11 @@ func (l *Lexicon) lemmatizeWithInfo(tokens []string, masks []Masks, context *sen
 	return infos, nil
 }
 
-// packMasks сводит маски в один байт флагов на токен. Маска не длины входа —
-// ошибка, а не усечение: усечение молча сдвинуло бы разметку.
+// packMasks merges the masks into one flag byte per token. A mask of the wrong
+// length is an error: cutting it would silently shift the marks.
 func packMasks(masks []Masks, count int) ([]byte, error) {
 	if len(masks) == 0 {
-		return nil, nil // горячий путь: проверка масок стоит ~20 нс на вызов
+		return nil, nil // hot path: checking empty masks costs about 20 ns per call
 	}
 	mask, err := one("lemmatize", "Masks", masks)
 	if err != nil {
@@ -144,8 +146,8 @@ func (m Masks) validate(count int) error {
 			return &Error{
 				Op:   "lemmatize",
 				Code: CodeArg,
-				Message: "маска " + mask.name + " не длины входа: " +
-					strconv.Itoa(len(mask.values)) + " вместо " + strconv.Itoa(count),
+				Message: "mask " + mask.name + " has " +
+					strconv.Itoa(len(mask.values)) + " values for " + strconv.Itoa(count) + " tokens",
 			}
 		}
 	}
@@ -166,8 +168,8 @@ func (m Masks) flagsAt(index int) uint8 {
 	return flags
 }
 
-// batch раскладывает ответы пакета по dst и/или infos. Пустой пакет ядро не
-// зовёт: на закрытом словаре он тоже успех.
+// batch writes the answers to dst, infos or both. An empty batch never reaches
+// the engine, so it succeeds even on a closed lexicon.
 func (l *Lexicon) batch(dst []string, infos []Info, tokens []string, flags []byte, context *sentence) error {
 	if len(tokens) == 0 {
 		return nil
@@ -177,7 +179,6 @@ func (l *Lexicon) batch(dst []string, infos []Info, tokens []string, flags []byt
 	if err := l.probeBatch(buf, tokens, flags, "lemmatize", infos != nil, context); err != nil {
 		return err
 	}
-	// Совпавшая с формой лемма не копируется: возвращается входная строка.
 	start := uint32(0)
 	for index, token := range tokens {
 		end := buf.outOff[index+1]
@@ -200,7 +201,7 @@ func (l *Lexicon) batch(dst []string, infos []Info, tokens []string, flags []byt
 	return nil
 }
 
-// probeBatch прогоняет пакет через ядро и оставляет ответы в buf.
+// probeBatch runs the batch and leaves the answers in buf.
 func (l *Lexicon) probeBatch(
 	buf *buffers, tokens []string, flags []byte, op string, wantSources bool, context *sentence,
 ) error {
@@ -210,7 +211,7 @@ func (l *Lexicon) probeBatch(
 	}
 	var ok bool
 	if buf.in, buf.offsets, ok = pack(buf.in, buf.offsets, tokens); !ok {
-		return &Error{Op: op, Code: CodeArg, Message: "пакет длиннее 4 ГиБ"}
+		return &Error{Op: op, Code: CodeArg, Message: "tokens exceed 4 GiB"}
 	}
 	buf.outOff = grow(buf.outOff, len(tokens)+1)
 	buf.same = grow(buf.same, len(tokens))
@@ -224,7 +225,7 @@ func (l *Lexicon) probeBatch(
 	buf.uposIn = buf.uposIn[:0]
 	if context != nil && context.upos != nil {
 		if buf.uposIn, buf.uposOff, ok = pack(buf.uposIn, buf.uposOff, context.upos); !ok {
-			return &Error{Op: op, Code: CodeArg, Message: "теги длиннее 4 ГиБ"}
+			return &Error{Op: op, Code: CodeArg, Message: "upos tags exceed 4 GiB"}
 		}
 		upos = offsetPtr(buf.uposOff)
 	}
@@ -263,15 +264,16 @@ func (l *Lexicon) probeBatch(
 	return errShortBuffer(op)
 }
 
-// AppendLemmatized дописывает к dst лемматизированный текст и возвращает
-// выросший срез, как append. Без масок и с достаточной ёмкостью dst Go-аллокаций
-// нет.
+// AppendLemmatized appends the lemmatized text to dst and returns the extended
+// slice, like append. Without masks and with enough capacity in dst it does not
+// allocate.
 //
 //	out, err = lex.AppendLemmatized(out[:0], tokens, gaps)
 //
-// gaps — текст до первого токена, между соседними и после последнего, то есть
-// на один элемент больше, чем токенов; собранный обратно текст отличается от
-// исходного только леммами. nil — склеить одним пробелом, без краёв.
+// gaps holds the text before the first token, between tokens and after the
+// last, so it has one element more than tokens. The result then differs from
+// the original text only in the lemmas. With nil gaps, lemmas are joined by one
+// space.
 func (l *Lexicon) AppendLemmatized(
 	dst []byte, tokens []string, gaps []string, masks ...Masks,
 ) ([]byte, error) {
@@ -283,8 +285,8 @@ func (l *Lexicon) AppendLemmatized(
 		return dst, &Error{
 			Op:   "append_lemmatized",
 			Code: CodeArg,
-			Message: "gaps: " + strconv.Itoa(len(gaps)) + " элементов, ожидалось " +
-				strconv.Itoa(len(tokens)+1) + " — по одному до, между и после токенов",
+			Message: "gaps has " + strconv.Itoa(len(gaps)) + " elements, want " +
+				strconv.Itoa(len(tokens)+1) + ": before, between and after the tokens",
 		}
 	}
 	if len(tokens) == 0 {

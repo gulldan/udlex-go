@@ -9,7 +9,7 @@ import (
 	"github.com/gulldan/udlex-go"
 )
 
-// Связный текст: частотные короткие слова, которые лежат в кэше.
+// Frequent short words, which stay in the CPU cache.
 const runningText = "Вчера вечером научные сотрудники института опубликовали результаты " +
 	"новых исследований и рассказали журналистам о том как менялся климат " +
 	"в северных областях страны за последние тридцать лет "
@@ -20,10 +20,10 @@ func benchTokens() []string {
 
 func report(b *testing.B, tokens int) {
 	b.Helper()
-	b.ReportMetric(float64(b.N*tokens)/b.Elapsed().Seconds(), "токенов/с")
+	b.ReportMetric(float64(b.N*tokens)/b.Elapsed().Seconds(), "tokens/s")
 }
 
-// Потокенный вызов: здесь видна цена перехода границы, а не поиска.
+// One cgo call per token: shows the cost of the boundary.
 func BenchmarkLemma(b *testing.B) {
 	lex := lexicon(b, "rus")
 	tokens := benchTokens()
@@ -52,13 +52,13 @@ func BenchmarkKnows(b *testing.B) {
 	report(b, 1)
 }
 
-// Пакет: один переход границы на предложение.
+// One cgo call per sentence.
 func BenchmarkLemmatize(b *testing.B) {
 	lex := lexicon(b, "rus")
 	all := benchTokens()
 	for _, size := range []int{1, 8, 32, 300} {
 		tokens := all[:min(size, len(all))]
-		b.Run(strconv.Itoa(len(tokens))+"_токенов", func(b *testing.B) {
+		b.Run(strconv.Itoa(len(tokens))+"_tokens", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				if _, err := lex.Lemmatize(tokens); err != nil {
@@ -70,12 +70,12 @@ func BenchmarkLemmatize(b *testing.B) {
 	}
 }
 
-// С переиспользованием среза аллоцируются только изменившиеся леммы.
+// Reusing the slice leaves only the changed lemmas to allocate.
 func BenchmarkLemmatizeInto(b *testing.B) {
 	lex := lexicon(b, "rus")
 	for name, tokens := range map[string][]string{
-		"словарь": benchTokens(),
-		"текст":   strings.Fields(strings.Repeat(runningText, 8)),
+		"dictionary": benchTokens(),
+		"text":       strings.Fields(strings.Repeat(runningText, 8)),
 	} {
 		b.Run(name, func(b *testing.B) {
 			dst := make([]string, len(tokens))
@@ -103,7 +103,7 @@ func BenchmarkLemmatizeWithInfo(b *testing.B) {
 	report(b, len(tokens))
 }
 
-// Ноль аллокаций здесь проверяет TestAllocations.
+// TestAllocations checks that this does not allocate.
 func BenchmarkAppendLemmatized(b *testing.B) {
 	lex := lexicon(b, "rus")
 	tokens := strings.Fields(strings.Repeat(runningText, 8))
@@ -120,9 +120,6 @@ func BenchmarkAppendLemmatized(b *testing.B) {
 
 func BenchmarkLemmaSpanText(b *testing.B) {
 	lex := lexicon(b, "rus")
-	if err := lex.EnsureEntities(); err != nil {
-		b.Skipf("таблица сущностей не открылась: %v", err)
-	}
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, err := lex.LemmaSpanText("Нижнего Новгорода"); err != nil {
@@ -131,7 +128,7 @@ func BenchmarkLemmaSpanText(b *testing.B) {
 	}
 }
 
-// Горутины в одном словаре: общий на горячем пути только пул буферов.
+// Goroutines share only the buffer pool on the hot path.
 func BenchmarkLemmatizeParallel(b *testing.B) {
 	lex := lexicon(b, "rus")
 	tokens := benchTokens()

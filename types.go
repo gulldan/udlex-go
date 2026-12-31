@@ -5,38 +5,37 @@ import (
 	"strconv"
 )
 
-// Source — ступень, которая выдала ответ. Значения и имена [Source.String]
-// совпадают с полем source в Python-API.
+// Source is the stage that produced a lemma. Its values and [Source.String]
+// names are stable and match the source field of the Python package.
 type Source uint8
 
-// Стабильные коды C ABI.
+// Stages, in the order of their C ABI codes.
 const (
-	SourceEntity        Source = iota // точная запись газеттира
-	SourceEntityLower                 // она же по ключу в нижнем регистре
-	SourceExact                       // корпусная таблица по точной форме
-	SourceLower                       // корпусная таблица в нижнем регистре
-	SourceExactLower                  // точная корпусная таблица по ключу в нижнем регистре
-	SourceExternal                    // внешний словарь-анализатор
-	SourceExternalLower               // он же по ключу в нижнем регистре
-	SourceRule                        // продуктивное суффиксное правило
-	SourceIdentity                    // не ответил никто, осталась поверхность
-	SourceProtected                   // вызывающий запретил трогать строку
-	SourceComposed                    // многословный спан, собранный пословно
-	SourcePhrase                      // многословный спан по фразовому шаблону
-	SourceUser                        // точный ручной override
-	SourceUserLower                   // ручной override по locale-aware lowercase
-	SourceContext                     // ключ контекста точной таблицы (UPOS или сосед)
+	SourceEntity        Source = iota // entity table
+	SourceEntityLower                 // entity table, lowercase key
+	SourceExact                       // treebank vocabulary, exact form
+	SourceLower                       // treebank vocabulary, lowercase table
+	SourceExactLower                  // treebank vocabulary, exact table with a lowercase key
+	SourceExternal                    // merged dictionary table
+	SourceExternalLower               // merged dictionary table, lowercase key
+	SourceRule                        // guess for an unknown word
+	SourceIdentity                    // nothing matched; the input is returned
+	SourceProtected                   // the caller asked to keep the input
+	SourceComposed                    // span lemmatized word by word
+	SourcePhrase                      // span rewritten by a pattern
+	SourceUser                        // user dictionary
+	SourceUserLower                   // user dictionary, lowercase key
+	SourceContext                     // treebank vocabulary, chosen by a neighbour or a UPOS tag
 )
 
-//nolint:gochecknoglobals // таблица имён по коду Source
+//nolint:gochecknoglobals // names by Source code
 var sourceNames = [...]string{
 	"entity", "entity_lower", "exact", "lower", "exact_lower", "external",
 	"external_lower", "rule", "identity", "protected", "composed", "phrase",
 	"user", "user_lower", "context",
 }
 
-// String возвращает стабильное имя ступени: по нему считают покрытие и пишут
-// логи, поэтому имена не меняются.
+// String returns the stable name of the stage, for logs and statistics.
 func (s Source) String() string {
 	if s.IsValid() {
 		return sourceNames[s]
@@ -44,13 +43,12 @@ func (s Source) String() string {
 	return "source(" + strconv.Itoa(int(s)) + ")"
 }
 
-// IsValid сообщает, входит ли значение в enum этой версии. Методы пакета
-// возвращают только допустимые значения; проверка нужна Source, восстановленному
-// из числа или внешнего формата.
+// IsValid reports whether this version knows the value. Methods of this package
+// return only valid values; check a Source that you read from elsewhere.
 func (s Source) IsValid() bool { return s <= SourceContext }
 
-// IsKnown сообщает, пришёл ли ответ из сохранённой записи словаря, а не из
-// догадки. Правило, поверхность и пословная сборка — не записи.
+// IsKnown reports whether the lemma is a stored dictionary entry and not a
+// guess, a composed span or the input itself.
 func (s Source) IsKnown() bool {
 	switch s {
 	case SourceEntity, SourceEntityLower, SourceExact, SourceLower,
@@ -62,30 +60,29 @@ func (s Source) IsKnown() bool {
 	}
 }
 
-// IsLemmatized сообщает, дал ли ответ хоть один этап лемматизации. Это не
-// сравнение леммы с входом: начальная форма может совпасть с ним побайтово.
-// Ложь только для [SourceIdentity], [SourceProtected] и неизвестных кодов.
+// IsLemmatized reports whether any stage answered. It is false only for
+// [SourceIdentity], [SourceProtected] and invalid values. A lemma can equal its
+// token and still be lemmatized.
 func (s Source) IsLemmatized() bool {
 	return s.IsValid() && s != SourceIdentity && s != SourceProtected
 }
 
-// Info — лемма и ступень, которая её выдала. Производные флаги не хранятся:
-// info.Source.IsKnown(), info.Source.IsLemmatized() и info.Lemma != token.
+// Info is a lemma and the stage that produced it.
 type Info struct {
-	Lemma  string // текст леммы
-	Source Source // финальная ступень, которая выдала ответ
+	Lemma  string
+	Source Source
 }
 
-// Call — флаги одного потокенного вызова; в Python это именованные аргументы
-// с теми же именами. Нулевое значение — обычный токен в середине предложения.
+// Call holds the options of a single-token call. The zero value is an ordinary
+// token inside a sentence.
 type Call struct {
-	// SentenceInitial: токен открывает предложение. Важно только для слова с
-	// заглавной — отделяет обычное слово от имени собственного.
+	// SentenceInitial marks the first token of a sentence. It matters only for
+	// a capitalized token: a common word or a name.
 	SentenceInitial bool
-	// Protected возвращает строку как есть, без единого поиска.
+	// Protected returns the token unchanged without a lookup.
 	Protected bool
-	// Entity включает узкий entity-профиль: точная таблица имён собственных,
-	// затем сам текст. Спановый путь шире, см. [Lexicon.LemmaSpanText].
+	// Entity looks only in the entity table and otherwise returns the token
+	// unchanged. For whole mentions use [Lexicon.LemmaSpanText].
 	Entity bool
 }
 
@@ -94,15 +91,15 @@ func (c Call) flags() uint8 {
 		flagIf(c.Entity, flagEntity)
 }
 
-// Span — флаги спанового вызова.
+// Span holds the options of a span call.
 type Span struct {
-	// Separators — исходный текст между соседними токенами спана, ровно
-	// «токенов минус один» элемент. Без него каждый стык — один пробел.
+	// Separators is the original text between the tokens of the span, one
+	// element fewer than tokens. If nil, tokens are joined by single spaces.
 	Separators []string
-	// SentenceInitial — открывает ли спан предложение; влияет только на
-	// однословный фолбэк.
+	// SentenceInitial marks a span that starts a sentence. It matters only for
+	// spans of one word.
 	SentenceInitial bool
-	// Protected возвращает собранную поверхность без единого поиска.
+	// Protected returns the joined span unchanged without a lookup.
 	Protected bool
 }
 
@@ -117,17 +114,16 @@ func flagIf(set bool, flag uint8) uint8 {
 	return 0
 }
 
-// Masks — необязательные маски пакетного вызова, каждая строго длины входа.
-// Nil-маска — поведение по умолчанию: первый токен открывает предложение,
-// защиты и entity-разметки нет.
+// Masks marks tokens of a batch. Each mask is nil or has one value per token.
+// With a nil SentenceInitial, only the first token starts a sentence.
 type Masks struct {
 	SentenceInitial []bool
 	Protected       []bool
 	Entities        []bool
 }
 
-// Probes — какие таблицы лексикону разрешено спрашивать; фиксируется при
-// загрузке. Нулевая структура запрещает всё, по умолчанию — [DefaultProbes].
+// Probes lists the tables a lexicon may use; it is fixed at load time. The zero
+// value turns everything off. The default is [DefaultProbes].
 type Probes struct {
 	UseEntities      bool
 	UseEntitiesLower bool
@@ -140,8 +136,8 @@ type Probes struct {
 	Protected        bool
 }
 
-// DefaultProbes — профиль `udlex.load` без аргументов: корпусные таблицы,
-// внешний словарь и суффиксные правила; таблица имён — только по флагу вызова.
+// DefaultProbes turns on the treebank tables, the merged dictionary and guesses.
+// The entity table answers only when a call asks for it.
 func DefaultProbes() Probes {
 	return Probes{
 		UseExact:         true,
@@ -153,27 +149,26 @@ func DefaultProbes() Probes {
 	}
 }
 
-// Language — строка каталога бандла: что установлено и насколько оно хорошо.
-// Accuracy читается только вместе с Baseline, разницу считает [Language.Gain].
+// Language is one dictionary of a bundle. Read Accuracy together with Baseline;
+// [Language.Gain] returns the difference.
 type Language struct {
-	ISO6393        string   `json:"iso639_3"`        // код ISO 639-3, по которому язык грузят
-	Name           string   `json:"name"`            // человекочитаемое имя языка
-	Lexicon        string   `json:"lexicon"`         // словарь за ним, обычно трибанк UD
+	ISO6393        string   `json:"iso639_3"`        // ISO 639-3 code to pass to [Load]
+	Name           string   `json:"name"`            // English name
+	Lexicon        string   `json:"lexicon"`         // directory in the bundle; also accepted by [Load]
 	Variant        string   `json:"variant"`         // full, lookup, rules, corpus, identity
-	TrainingTokens uint64   `json:"training_tokens"` // сколько размеченных токенов ушло в обучение
-	Entries        uint64   `json:"entries"`         // сколько строк «форма → лемма» в таблицах
-	Accuracy       *float64 `json:"accuracy"`        // точное совпадение на отложенной выборке
-	Baseline       *float64 `json:"baseline"`        // сколько даёт копирование поверхности
-	IsUseful       *bool    `json:"is_useful"`       // измерение показало выигрыш над копированием
-	// Оценка на выборке, которая выбрала вариант (dev или train-cv): у
-	// отгружаемых словарей test-измерения нет.
+	TrainingTokens uint64   `json:"training_tokens"` // annotated tokens it learned from
+	Entries        uint64   `json:"entries"`         // stored word-to-lemma rows
+	Accuracy       *float64 `json:"accuracy"`        // exact lemma match on test data; nil if not measured
+	Baseline       *float64 `json:"baseline"`        // accuracy of returning every token unchanged
+	IsUseful       *bool    `json:"is_useful"`       // whether it beats the baseline
+	// Scores on the data that chose the variant (dev or train-cv). They are the
+	// only scores in dictionaries without a test measurement.
 	SelectedOn        *string  `json:"selected_on"`
 	SelectionAccuracy *float64 `json:"selection_accuracy"`
 	SelectionBaseline *float64 `json:"selection_baseline"`
 }
 
-// Gain — сколько точности словарь добавляет к копированию поверхности.
-// Второе значение — false, если хотя бы одна из сторон не измерялась.
+// Gain returns Accuracy minus Baseline, or false if either was not measured.
 func (l Language) Gain() (float64, bool) {
 	if l.Accuracy == nil || l.Baseline == nil {
 		return 0, false
@@ -181,92 +176,92 @@ func (l Language) Gain() (float64, bool) {
 	return *l.Accuracy - *l.Baseline, true
 }
 
-// Meta — паспорт открытого словаря: те же поля, что свойства Lexicon в Python.
+// Meta describes an open dictionary.
 type Meta struct {
-	Name           string   `json:"name"`        // идентификатор лексикона, обычно трибанк UD
-	Language       string   `json:"language"`    // человекочитаемое имя языка
-	ISO6393        string   `json:"iso639_3"`    // код языка по ISO 639-3
-	Source         string   `json:"source"`      // из чего лексикон выучен
-	Variant        string   `json:"variant"`     // какие части лексикона везёт бандл
-	SelectedOn     *string  `json:"selected_on"` // какие данные выбрали вариант: dev или train-cv
+	Name           string   `json:"name"`        // lexicon name, usually the language code or a treebank
+	Language       string   `json:"language"`    // English name of the language
+	ISO6393        string   `json:"iso639_3"`    // ISO 639-3 code
+	Source         string   `json:"source"`      // data it learned from
+	Variant        string   `json:"variant"`     // full, lookup, rules, corpus, identity
+	SelectedOn     *string  `json:"selected_on"` // data that chose the variant: dev or train-cv
 	TrainingTokens uint64   `json:"training_tokens"`
 	Entries        uint64   `json:"entries"`
 	Accuracy       *float64 `json:"accuracy"`
 	Baseline       *float64 `json:"baseline"`
 	IsUseful       *bool    `json:"is_useful"`
-	// С непустым user-слоем три поля выше nil: качество базы не выдаётся за
-	// качество изменённых ответов. Base* хранят факты базы.
+	// With a non-empty user dictionary the three fields above are nil, because
+	// the answers are no longer the measured ones. The Base fields keep the
+	// scores of the dictionary itself.
 	BaseAccuracy      *float64 `json:"base_accuracy"`
 	BaseBaseline      *float64 `json:"base_baseline"`
 	BaseIsUseful      *bool    `json:"base_is_useful"`
 	HasUserDictionary bool     `json:"has_user_dictionary"`
 	UserEntries       uint64   `json:"user_entries"`
 	UserGeneration    *string  `json:"user_generation"`
-	Generation        *string  `json:"generation"`     // неизменяемое поколение, на которое смотрит current
-	FormatVersion     uint32   `json:"format_version"` // версия раскладки на диске
-	Normalization     string   `json:"normalization"`  // нормальная форма Unicode ключей и строк
-	SpanCase          *string  `json:"span_case"`      // конвенция регистра спанов из поколения
-	SpanMultiword     *string  `json:"span_multiword"` // конвенция многословных спанов из поколения
-	// Действующие конвенции: отличаются от поколения только после
-	// [WithSpanCase] или [WithSpanMultiword].
+	Generation        *string  `json:"generation"`     // immutable version of the files on disk
+	FormatVersion     uint32   `json:"format_version"` // on-disk format
+	Normalization     string   `json:"normalization"`  // Unicode normalization of keys and lemmas
+	SpanCase          *string  `json:"span_case"`      // how the dictionary cases spans; nil if not set
+	SpanMultiword     *string  `json:"span_multiword"` // how it answers multiword spans; nil if not set
+	// Span rules in effect. They differ from the dictionary's only after
+	// [WithSpanCase] or [WithSpanMultiword].
 	EffectiveSpanCase      string `json:"effective_span_case"`
 	EffectiveSpanMultiword string `json:"effective_span_multiword"`
-	// Строчный ретрай таблицы имён в спановом пути: открыла ли его политика
-	// поколения и действует ли он сейчас (явная опция побеждает поколение).
+	// Whether span calls retry the entity table with a lowercase key: as the
+	// dictionary asks, and as in effect after [WithEntitiesLower].
 	EntityLower            bool `json:"entity_lower"`
 	EffectiveEntitiesLower bool `json:"effective_entities_lower"`
 }
 
-// Code — что именно отказало. Коды ядра приходят из C ABI; CodeClosed и
-// CodeABI добавляет сама Go-обвязка.
+// Code says what failed.
 type Code int32
 
-// Коды отказов.
+// Error codes.
 const (
-	CodeArg      Code = -1 // аргумент нарушает контракт
-	CodeUTF8     Code = -2 // вход не UTF-8 или граница режет символ
-	CodeOpen     Code = -3 // словарь не открылся
-	CodeSurface  Code = -4 // поверхность спана пуста или с краевым пробелом
-	CodeEntities Code = -5 // таблица именованных сущностей повреждена
-	CodePanic    Code = -6 // паника внутри ядра, перехваченная на границе
-	CodeClosed   Code = -7 // вызов к закрытому словарю; оборачивает [ErrClosed]
-	CodeABI      Code = -8 // ядро вернуло неизвестное значение ABI
+	CodeArg      Code = -1 // invalid argument
+	CodeUTF8     Code = -2 // input is not UTF-8
+	CodeOpen     Code = -3 // the dictionary is missing, damaged or in an unsupported format
+	CodeSurface  Code = -4 // the span is empty or has leading or trailing whitespace
+	CodeEntities Code = -5 // no longer returned: [Load] reports a damaged entity table as CodeOpen
+	CodePanic    Code = -6 // internal engine error
+	CodeClosed   Code = -7 // the lexicon is closed; wraps [ErrClosed]
+	CodeABI      Code = -8 // the engine returned an unknown value
 )
 
 func (c Code) String() string {
 	switch c {
 	case CodeArg:
-		return "аргумент"
+		return "invalid argument"
 	case CodeUTF8:
-		return "не UTF-8"
+		return "invalid UTF-8"
 	case CodeOpen:
-		return "словарь не открылся"
+		return "cannot open the dictionary"
 	case CodeSurface:
-		return "поверхность спана"
+		return "invalid span"
 	case CodeEntities:
-		return "таблица сущностей"
+		return "damaged entity table"
 	case CodePanic:
-		return "паника ядра"
+		return "engine panic"
 	case CodeClosed:
-		return "словарь закрыт"
+		return "lexicon is closed"
 	case CodeABI:
-		return "нарушение ABI"
+		return "ABI mismatch"
 	default:
-		return "код " + strconv.Itoa(int(c))
+		return "code " + strconv.Itoa(int(c))
 	}
 }
 
-// Error — отказ одного вызова. Все ошибки пакета имеют этот тип:
+// Error is the type of every error in this package:
 //
 //	var failure *udlex.Error
 //	if errors.As(err, &failure) && failure.Code == udlex.CodeSurface { … }
 //
-// Причина с собственным именем ещё и обёрнута: errors.Is(err, udlex.ErrClosed).
+// A closed lexicon also matches errors.Is(err, udlex.ErrClosed).
 type Error struct {
-	Op      string // какой вызов отказал
-	Code    Code   // что именно отказало
-	Message string // текст от ядра, уже с путями и причиной
-	Err     error  // причина с собственным именем, если она есть
+	Op      string // the call that failed
+	Code    Code   // what failed
+	Message string // details, with paths where they matter
+	Err     error  // [ErrClosed] or nil
 }
 
 func (e *Error) Error() string {
@@ -280,5 +275,5 @@ func (e *Error) Error() string {
 	}
 }
 
-// Unwrap отдаёт именованную причину для errors.Is.
+// Unwrap returns Err for [errors.Is].
 func (e *Error) Unwrap() error { return e.Err }

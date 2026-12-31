@@ -1,32 +1,37 @@
-[English](README.md) · **Русский** · [简体中文](README.zh-CN.md)
+[English](https://github.com/gulldan/udlex-go/blob/master/README.md) · **Русский** · [简体中文](https://github.com/gulldan/udlex-go/blob/master/README.zh-CN.md) · [Español](https://github.com/gulldan/udlex-go/blob/master/README.es.md) · [日本語](https://github.com/gulldan/udlex-go/blob/master/README.ja.md) · [Deutsch](https://github.com/gulldan/udlex-go/blob/master/README.de.md)
 
 # udlex для Go
 
-Пакет принимает список слов и возвращает их начальные формы.
-В примере `[cats mice unknown]` превращается в `[cat mouse unknown]`.
-Вы разбиваете текст на слова. После установки словаря
-[движок на Rust](https://github.com/gulldan/udlex) работает без сети.
+[![Go Reference](https://pkg.go.dev/badge/github.com/gulldan/udlex-go.svg)](https://pkg.go.dev/github.com/gulldan/udlex-go) [![CI](https://github.com/gulldan/udlex-go/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/gulldan/udlex-go/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/gulldan/udlex-go/blob/master/LICENSE)
 
-Я [связал Go с Rust через cgo](https://github.com/gulldan/udlex-go/commit/5378e74de5336ceaa34697f701adb0340eb77690), чтобы передавать слова пакетами
-и использовать один выходной буфер для нескольких вызовов.
+**Библиотека Go для [udlex](https://github.com/gulldan/udlex), быстрого лемматизатора для 224 языков.** Она приводит каждое слово текста, разбитого на токены, к начальной форме: `mice were running` превращается в `mouse be run`. Это помогает искать слова в любой форме и подсчитывать их в корпусе текстов. Библиотека работает локально на обычном процессоре и на одинаковый ввод всегда даёт одинаковый ответ.
 
-## Запуск примера
+## Установка
 
-Нужны Go 1.24 или новее, компилятор C и `CGO_ENABLED=1`. В модуль входят
-статические библиотеки для Linux с glibc и macOS на amd64 и arm64.
-Для Linux с musl (Alpine) на amd64 добавьте `-tags musl` к командам
-тестирования и сборки.
+Выполните команды в своём модуле Go. В пустом каталоге сначала запустите `go mod init example`.
 
 ```sh
-git clone --branch v1.0.1 --depth 1 https://github.com/gulldan/udlex-go.git
-cd udlex-go
-CGO_ENABLED=1 go test -run '^Example$' -v
+go get github.com/gulldan/udlex-go@v1.2.2
+curl -fLO https://github.com/gulldan/udlex/releases/download/v1.2.1/udlex-dict-eng-nc-1.2.1-bundle.tar.gz
+tar -xzf udlex-dict-eng-nc-1.2.1-bundle.tar.gz
 ```
 
-При успехе вы увидите `PASS`. Go сравнивает вывод функции
-[Example](example_test.go) с `[cat mouse unknown]`. В репозитории уже есть
-[небольшой тестовый словарь](testdata/smoke-bundle), поэтому для этой
-проверки ничего дополнительно скачивать не нужно.
+Версии модуля и движка внутри него совпадают. Модуль v1.2.2 читает все выпущенные словари, от v1.0.0 до v1.2.1.
+
+**Английский словарь разрешено использовать только в некоммерческих целях.** У немецкого, испанского, французского, португальского, русского и японского словарей лицензия CC BY-SA 4.0: коммерческое использование разрешено на её условиях. [Лицензии всех языков](https://github.com/gulldan/udlex/blob/main/docs/languages.md)
+
+Нужны Go 1.24 или новее, компилятор C и `CGO_ENABLED=1`. Поддерживаемые платформы:
+
+| Система | amd64 | arm64 | Сборка |
+| --- | --- | --- | --- |
+| Linux с glibc | да | да | `go build` |
+| Linux с musl (Alpine) | да | нет | `go build -tags musl` |
+| macOS | да | да | `go build` |
+| Windows | нет | нет | — |
+
+## Использование
+
+Сохраните код в файл `main.go` рядом с распакованным каталогом `bundle` и выполните `go run .`
 
 ```go
 package main
@@ -39,59 +44,42 @@ import (
 )
 
 func main() {
-	lexicon, err := udlex.Load("testdata/smoke-bundle", "eng")
+	lexicon, err := udlex.Load("bundle", "eng")
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer lexicon.Close()
 
-	lemmas, err := lexicon.Lemmatize([]string{"cats", "mice", "unknown"})
+	lemmas, err := lexicon.Lemmatize([]string{"mice", "were", "running"})
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println(lemmas) // [cat mouse unknown]
+	fmt.Println(lemmas) // [mouse be run]
 }
 ```
 
-## Подключение к проекту
+- Загрузите словарь один раз и используйте его из любого числа горутин. Вызовите `Close`, когда все они закончат работу. Не меняйте файлы словаря, пока он открыт.
+- `udlex.LoadInstalled("eng")` берёт каталог из переменной `UDLEX_BUNDLE`, а если она не задана — `./bundle`.
+- `LemmatizeContext(tokens, nil, true)` учитывает и соседние слова: `the left side` остаётся `the left side`, а `Lemmatize` возвращает `the leave side`.
+- `LemmatizeWithInfo` дополнительно показывает, взят ответ из словаря или угадан. [Все функции](https://pkg.go.dev/github.com/gulldan/udlex-go)
 
-В каталоге своего Go-модуля выполните команду ниже. Путь импорта заканчивается
-на `udlex-go`, а имя пакета в коде — `udlex`.
+## Языки и лицензии
 
-```sh
-go get github.com/gulldan/udlex-go@v1.0.1
-```
+В [таблице языков](https://github.com/gulldan/udlex/blob/main/docs/languages.md) указаны код, лицензия, размер и точность каждого из 224 словарей. Для русского языка замените `eng-nc` на `rus` в двух строках загрузки и вызовите `udlex.Load("bundle", "rus")`. В одном каталоге `bundle` может лежать несколько словарей.
 
-У модуля и словарей разные версии. В этом примере **модуль Go v1.0.1** работает
-со **словарём v1.0.0** из [релиза udlex](https://github.com/gulldan/udlex/releases/tag/v1.0.0).
-Список языков есть в файле `DICTIONARIES.json` того же релиза.
-Чтобы подключить русский язык, скачайте архив в рабочий каталог приложения.
+Архивы с `-nc` в названии предназначены **только для некоммерческого использования**. Если вы поставляете словарь вместе с программой, соблюдайте его лицензию и сохраните `bundle/<iso>/LICENSES`.
 
-```sh
-curl -fLO https://github.com/gulldan/udlex/releases/download/v1.0.0/udlex-dict-rus-1.0.0-bundle.tar.gz
-tar -xzf udlex-dict-rus-1.0.0-bundle.tar.gz
-```
+## Ограничения
 
-После распаковки появится каталог `bundle/rus`. Замените вызов `Load`
-в примере на `udlex.Load("bundle", "rus")` и передайте русские слова.
-Первый аргумент — **родительский каталог**, второй — код языка ISO 639-3.
-В один каталог можно распаковать несколько словарей.
+- **Входные данные.** Передавайте готовые токены. Модуль не делит текст на слова и предложения.
+- **Неоднозначные слова.** `Lemmatize` рассматривает каждое слово отдельно. `LemmatizeContext` смотрит ещё и на соседние слова, не больше двух с каждой стороны, как `lemmatize` в Python, и всё же может выбрать не ту лемму.
+- **Незнакомые слова.** Большинство словарей угадывает начальную форму. Чтобы оставлять такие слова без изменений, передайте в `Load` параметр `udlex.WithoutRules()`.
+- **Точность.** В зависимости от языка она составляет от менее 40% до почти 100%.
 
-- `udlex.LoadInstalled("rus")` берёт путь из `UDLEX_BUNDLE`, по умолчанию — `./bundle`.
-- Загружайте словарь из доверенного источника один раз. Пока он открыт,
-  не меняйте файлы. Один объект можно использовать из нескольких горутин.
-  Вызовите `Close`, когда все они закончат чтение.
-- Чтобы оставлять незнакомые слова без изменений, передайте в `Load`
-  параметр `udlex.WithoutRules()`. См. [параметры загрузки](lexicon.go)
-  и [другие примеры](example_test.go).
+## Нативные библиотеки
 
-## Сборка и лицензии
+Движок на Rust входит в модуль в виде статических библиотек, поэтому устанавливать Rust не нужно. Собрать их самостоятельно можно по [инструкции](https://github.com/gulldan/udlex-go/blob/master/native/README.md). CI проверяет их [суммы SHA-256](https://github.com/gulldan/udlex-go/blob/master/lib/SHA256SUMS).
 
-В [инструкции по сборке](native/README.md) указаны версия исходников Rust,
-целевые платформы и порядок проверки контрольных сумм. Код привязки для Go
-распространяется по лицензии [MIT](LICENSE).
+## Лицензия
 
-У словарей свои лицензии и сведения об авторах в `bundle/<iso>/LICENSES`.
-При распространении словаря сохраните эти сведения и соблюдайте условия
-лицензии выбранного языка. Архивы с `-nc` после кода языка, включая
-`udlex-dict-eng-nc-1.0.0-bundle.tar.gz`, разрешены **только для некоммерческого использования**.
+Код распространяется по [лицензии MIT](https://github.com/gulldan/udlex-go/blob/master/LICENSE). В статические библиотеки входят [сторонние пакеты Rust](https://github.com/gulldan/udlex-go/blob/master/native/licenses/CRATES.txt) со своими лицензиями.

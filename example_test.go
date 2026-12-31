@@ -31,7 +31,7 @@ func ExampleLanguage_Gain() {
 	// Output: 0.35
 }
 
-// Ядро читает диапазон форматов; что делать при отказе, говорит FormatRemedy.
+// The engine reads a range of formats; FormatRemedy says what to do about others.
 func ExampleFormatSupported() {
 	fmt.Println(udlex.FormatSupported(udlex.Constants().FormatVersion))
 
